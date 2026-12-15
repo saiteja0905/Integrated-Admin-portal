@@ -188,16 +188,21 @@ class ServiceCategory(BaseModel):
 class Announcement(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     title: str
-    message: str
-    target_audience: str  # "all", "customers", "workers", "specific_users"
-    target_user_ids: List[str] = []
-    announcement_type: str  # "info", "warning", "promotion", "maintenance"
-    priority: str = "normal"  # "low", "normal", "high"
-    start_date: datetime
-    end_date: Optional[datetime] = None
-    is_active: bool = True
+    description: str = ""
+    images: List[str] = []  # upload URLs, at most two
+    target_audience: str = "all"  # "all", "customers", "workers"
+    priority: str = "normal"  # "normal", "important", "urgent"
+    status: str = "draft"  # "draft", "scheduled", "published", "expired", "archived"
+    scheduled_at: Optional[datetime] = None
+    published_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    archived_at: Optional[datetime] = None
+    notified_at: Optional[datetime] = None  # when every recipient had been notified
+    corrected_at: Optional[datetime] = None
+    revisions: List[Dict[str, Any]] = []  # earlier versions of a corrected announcement
     created_by: str
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 # Fraud Detection Models
 class FraudAlert(BaseModel):

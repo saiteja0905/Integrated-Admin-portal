@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useNavigate, useParams, Link } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useNavigate, useParams, Link, useLocation } from 'react-router-dom';
 import { AdminLogin } from './components/AdminLogin';
 import { WorkerLogin } from './components/WorkerLogin';
 import {
@@ -13,11 +13,38 @@ import { Toaster } from './components/ui/sonner';
 import { MessagingHub } from './components/MessagingHub';
 import { NotificationBell } from './components/NotificationSystem';
 import { PaymentModal } from './components/PaymentModal';
-import { ScopeAgreementCard } from './components/ScopeAgreementCard';
-import { FamilyMode } from './components/FamilyMode';
+import { LocationPicker, isLocationReady } from './components/LocationPicker';
+import { JobWorkLocation } from './components/JobWorkLocation';
+import { EMPTY_LOCATION } from './lib/geo';
 import { AdminNewFeaturesOverview } from './components/AdminPortal';
 import { WorkerVerification } from './components/WorkerVerification';
+import { WorkspaceVideoUpload } from './components/WorkspaceVideoUpload';
+import { HelpCenter } from './components/HelpCenter';
+import { AdminSupportTickets } from './components/AdminSupportTickets';
+import { SanyuthLogo } from './components/SanyuthLogo';
+import { ConfirmPasswordField, getConfirmPasswordError } from './components/ConfirmPasswordField';
+import { WorkerProfileSetup, WORKER_SETUP_PATH } from './components/WorkerProfileSetup';
+import { WorkerProfileView } from './components/WorkerProfileView';
+import { CustomerProfile, ProfileAvatar, MobileNumberReminder } from './components/CustomerProfile';
 import { AdminWorkerVerification } from './components/AdminWorkerVerification';
+import { AdminAnnouncements } from './components/AdminAnnouncements';
+import { AnnouncementsPage, RecentAnnouncements } from './components/Announcements';
+import { TimePickerField } from './components/TimePickerField';
+import { formatTimeRange } from './lib/time';
+import {
+  BidQuotationModal,
+  ContractBidsDashboardCard,
+  ContractCardDetails,
+  ContractPostingFields,
+  CustomerContractPanel,
+  WorkerContractPanel,
+  formatINR,
+  isBiddingJob,
+  jobPriceText,
+  jobStatusText,
+  useNow,
+  validateBiddingHours
+} from './components/ContractBidding';
 import { toast } from 'sonner';
 import { API, getErrorMessage, assetUrl } from './lib/api';
 import { signInWithGoogle, checkRedirectResult } from './lib/firebase';
@@ -49,11 +76,13 @@ import {
   Calendar,
   Heart,
   HelpCircle,
+  Headphones,
   Sparkles,
   MessageCircle,
   CheckCircle,
   ArrowLeft,
   Camera,
+  Video,
   Upload,
   ChevronDown,
   Zap,
@@ -78,7 +107,6 @@ import {
   Handshake,
   FileText,
   ExternalLink,
-  ChevronRight,
   AlertCircle,
   CheckCircle2,
   XCircle,
@@ -86,6 +114,7 @@ import {
   BadgeCheck,
   ShieldCheck,
   Loader2,
+  Megaphone,
   Lock,
   EyeOff,
   ArrowRight
@@ -183,10 +212,14 @@ const AuthProvider = ({ children }) => {
     axios.defaults.headers.common['Authorization'] = `Bearer ${tokenData.access_token}`;
     setUser(tokenData.user);
     setToken(tokenData.access_token);
+    // The login response has no profile-setup status; load it for workers
+    if (tokenData.user?.role === 'worker') fetchUserInfo();
   };
 
+  const refreshUser = useCallback(() => fetchUserInfo(0), [fetchUserInfo]);
+
   return (
-    <AuthContext.Provider value={{ user, token, login, logout, loading, authError, retryAuth }}>
+    <AuthContext.Provider value={{ user, token, login, logout, loading, authError, retryAuth, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );
@@ -203,26 +236,31 @@ const useAuth = () => {
 // Components
 const Header = ({ onMenuClick }) => {
   const { user, logout } = useAuth();
+  const navigate = useNavigate();
   const [showProfile, setShowProfile] = useState(false);
+  const isCustomer = user?.role === 'customer';
 
   return (
     <header className="bg-white shadow-sm border-b border-orange-100 sticky top-0 z-50">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between items-center h-16">
-          <div className="flex items-center">
+          <div className="flex items-center min-w-0">
             <button
               onClick={onMenuClick}
               className="p-2 rounded-md text-gray-600 hover:text-gray-900 hover:bg-gray-100 lg:hidden"
             >
               <Menu className="w-6 h-6" />
             </button>
-            <div className="flex-shrink-0 ml-2 lg:ml-0">
-              <h1 className="text-2xl font-bold text-orange-600">Sanyuth</h1>
-              <p className="text-xs text-gray-500">AI Powered - Blue Collar Marketplace</p>
+            <div className="flex items-center ml-2 lg:ml-0 min-w-0">
+              <SanyuthLogo className="w-9 h-9 sm:w-10 sm:h-10 rounded-md mr-2 sm:mr-3" />
+              <div className="min-w-0">
+                <h1 className="text-2xl font-bold text-orange-600 leading-tight">Sanyuth</h1>
+                <p className="text-xs text-gray-500 truncate">AI Powered - Blue Collar Marketplace</p>
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center space-x-4">
+          <div className="flex items-center space-x-4 flex-shrink-0 ml-2">
             <NotificationBell />
             
             <div className="relative">
@@ -230,7 +268,11 @@ const Header = ({ onMenuClick }) => {
                 onClick={() => setShowProfile(!showProfile)}
                 className="flex items-center space-x-2 p-2 rounded-md hover:bg-gray-100"
               >
-                <UserCircle className="w-6 h-6 text-gray-600" />
+                {isCustomer ? (
+                  <ProfileAvatar name={user?.name} photoUrl={user?.profile_photo_url} size="w-7 h-7" textSize="text-xs" />
+                ) : (
+                  <UserCircle className="w-6 h-6 text-gray-600" />
+                )}
                 <span className="text-sm font-medium text-gray-700 hidden sm:block">
                   {user?.name}
                 </span>
@@ -242,6 +284,15 @@ const Header = ({ onMenuClick }) => {
                     <p className="text-sm font-medium text-gray-900">{user?.name}</p>
                     <p className="text-xs text-gray-500 capitalize">{user?.role}</p>
                   </div>
+                  {isCustomer && (
+                    <button
+                      onClick={() => { setShowProfile(false); navigate('/my-profile'); }}
+                      className="flex items-center w-full px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
+                    >
+                      <UserCircle className="w-4 h-4 mr-2" />
+                      My Profile
+                    </button>
+                  )}
                   <button className="flex items-center w-full px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
                     <Settings className="w-4 h-4 mr-2" />
                     Settings
@@ -272,8 +323,10 @@ const Sidebar = ({ isOpen, onClose, activeRoute, setActiveRoute }) => {
       { name: 'Dashboard', icon: Home, route: 'dashboard' },
       { name: 'My Jobs', icon: Briefcase, route: 'my-jobs' },
       { name: 'Post Job', icon: Plus, route: 'post-job' },
-      { name: 'Add Address', icon: MapPin, route: 'add-address' },
-      { name: 'Messages', icon: MessageCircle, route: 'messages' }
+      { name: 'Messages', icon: MessageCircle, route: 'messages' },
+      { name: 'My Profile', icon: UserCircle, route: 'my-profile' },
+      { name: 'Help Center', icon: HelpCircle, route: 'help' },
+      { name: 'Announcements', icon: Megaphone, route: 'announcements' }
     ],
     worker: [
       { name: 'Dashboard', icon: Home, route: 'dashboard' },
@@ -281,15 +334,19 @@ const Sidebar = ({ isOpen, onClose, activeRoute, setActiveRoute }) => {
       { name: 'Identity Verification', icon: ShieldCheck, route: 'identity-verification' },
       { name: 'My Applications', icon: Calendar, route: 'my-applications' },
       { name: 'Profile', icon: User, route: 'profile' },
-      { name: 'Messages', icon: MessageCircle, route: 'messages' }
+      { name: 'Messages', icon: MessageCircle, route: 'messages' },
+      { name: 'Announcements', icon: Megaphone, route: 'announcements' },
+      { name: 'Help Center', icon: HelpCircle, route: 'help' }
     ],
     admin: [
       { name: 'Dashboard', icon: Home, route: 'admin/dashboard' },
       { name: 'User Management', icon: Users, route: 'admin/users' },
       { name: 'Worker Verification', icon: ShieldCheck, route: 'admin/worker-verifications' },
       { name: 'Dispute Management', icon: Settings, route: 'admin/disputes' },
-      { name: 'Operations Center', icon: Sparkles, route: 'admin/features' },
-      { name: 'Analytics', icon: TrendingUp, route: 'admin/analytics' }
+      { name: 'Support Tickets', icon: Headphones, route: 'admin/support' },
+      { name: 'Contract Management', icon: Sparkles, route: 'admin/features' },
+      { name: 'Analytics', icon: TrendingUp, route: 'admin/analytics' },
+      { name: 'Announcements', icon: Megaphone, route: 'admin/announcements' }
     ]
   };
 
@@ -352,398 +409,14 @@ const Sidebar = ({ isOpen, onClose, activeRoute, setActiveRoute }) => {
   );
 };
 
-// Enhanced Worker Profile Component
-const WorkerProfile = () => {
-  const { user } = useAuth();
-  const [profile, setProfile] = useState(null);
-  const [isEditing, setIsEditing] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [formData, setFormData] = useState({
-    skills: [],
-    experience_years: 0,
-    certifications: [],
-    preferred_locations: [],
-    service_radius_km: 10
-  });
-
-  useEffect(() => {
-    fetchProfile();
-  }, []);
-
-  const fetchProfile = async () => {
-    try {
-      const response = await axios.get(`${API}/workers/profile`);
-      setProfile(response.data);
-      setFormData({
-        skills: response.data.skills || [],
-        experience_years: response.data.experience_years || 0,
-        certifications: response.data.certifications || [],
-        preferred_locations: response.data.preferred_locations || [],
-        service_radius_km: response.data.service_radius_km || 10
-      });
-    } catch (error) {
-      toast.error('Failed to fetch profile');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleSave = async () => {
-    try {
-      const response = await axios.put(`${API}/workers/profile`, formData);
-      setProfile(response.data);
-      setIsEditing(false);
-      toast.success('Profile updated successfully!');
-    } catch (error) {
-      toast.error(getErrorMessage(error, 'Failed to update profile'));
-    }
-  };
-
-  const addSkill = (skill) => {
-    if (skill && !formData.skills.includes(skill)) {
-      setFormData(prev => ({
-        ...prev,
-        skills: [...prev.skills, skill]
-      }));
-    }
-  };
-
-  const removeSkill = (skillToRemove) => {
-    setFormData(prev => ({
-      ...prev,
-      skills: prev.skills.filter(skill => skill !== skillToRemove)
-    }));
-  };
-
-  if (loading) {
-    return <div className="p-6"><div className="animate-pulse">Loading profile...</div></div>;
-  }
-
-  return (
-    <div className="p-6">
-      <div className="max-w-4xl mx-auto">
-        <div className="bg-white rounded-lg shadow-sm border p-6 mb-6">
-          <div className="flex justify-between items-start mb-6">
-            <div>
-              <h1 className="text-2xl font-bold text-gray-900">Worker Profile</h1>
-              <p className="text-gray-600">Build your professional profile to attract more customers</p>
-            </div>
-            <button
-              onClick={() => isEditing ? handleSave() : setIsEditing(true)}
-              className="flex items-center px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700"
-            >
-              {isEditing ? <Save className="w-4 h-4 mr-2" /> : <Edit className="w-4 h-4 mr-2" />}
-              {isEditing ? 'Save Changes' : 'Edit Profile'}
-            </button>
-          </div>
-
-          {/* Identity Verification Status Card */}
-          <div className={`rounded-xl p-4 mb-6 border flex flex-wrap justify-between items-center gap-3 ${
-            user?.is_verified || user?.verification_status === 'FULLY_VERIFIED' || user?.verification_status === 'VERIFIED'
-              ? 'bg-emerald-50/70 border-emerald-200'
-              : user?.verification_status === 'REJECTED' || user?.verification_status === 'IN_PERSON_FAILED'
-              ? 'bg-red-50/70 border-red-200'
-              : 'bg-orange-50/60 border-orange-200'
-          }`}>
-            <div className="flex items-center space-x-3">
-              <ShieldCheck className={`w-6 h-6 ${
-                user?.is_verified || user?.verification_status === 'FULLY_VERIFIED' || user?.verification_status === 'VERIFIED'
-                  ? 'text-emerald-600'
-                  : user?.verification_status === 'REJECTED' || user?.verification_status === 'IN_PERSON_FAILED'
-                  ? 'text-red-600'
-                  : 'text-orange-600'
-              }`} />
-              <div>
-                <h3 className="font-bold text-gray-900 text-sm">Identity Verification Status</h3>
-                <p className="text-xs text-gray-600">
-                  {user?.is_verified || user?.verification_status === 'FULLY_VERIFIED' || user?.verification_status === 'VERIFIED'
-                    ? '✓ You are a fully verified worker.'
-                    : user?.verification_status === 'IN_PERSON_SCHEDULED' || user?.verification_status === 'IN_PERSON_RESCHEDULED'
-                    ? '📅 In-person verification appointment scheduled. Check details.'
-                    : user?.verification_status === 'DOCUMENTS_APPROVED'
-                    ? '✓ Documents approved! In-person verification appointment pending scheduling.'
-                    : user?.verification_status === 'IN_PERSON_FAILED'
-                    ? '⚠️ In-person verification failed. Action required.'
-                    : user?.verification_status === 'NO_SHOW'
-                    ? '⚠️ Verification appointment missed. Contact admin for next steps.'
-                    : user?.verification_status === 'CANCELLED'
-                    ? 'Appointment cancelled. Pending new schedule.'
-                    : user?.verification_status === 'PENDING_VERIFICATION'
-                    ? 'Your verification documents are under admin review.'
-                    : user?.verification_status === 'REJECTED'
-                    ? 'Verification rejected. Action required.'
-                    : 'Upload your Aadhaar & Labour Certificate to get verified.'}
-                </p>
-              </div>
-            </div>
-            <button
-              onClick={() => navigate('/identity-verification')}
-              className={`px-4 py-2 rounded-lg text-xs font-bold text-white shadow-sm transition-colors ${
-                user?.is_verified || user?.verification_status === 'FULLY_VERIFIED' || user?.verification_status === 'VERIFIED'
-                  ? 'bg-emerald-600 hover:bg-emerald-700'
-                  : 'bg-orange-600 hover:bg-orange-700'
-              }`}
-            >
-              {user?.is_verified || user?.verification_status === 'FULLY_VERIFIED' || user?.verification_status === 'VERIFIED'
-                ? 'View Verification'
-                : 'Manage Verification'}
-            </button>
-          </div>
-
-          {/* Basic Info */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">Name</label>
-                <input
-                  type="text"
-                  value={user?.name || ''}
-                  disabled
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md bg-gray-50"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">Phone</label>
-                <input
-                  type="text"
-                  value={user?.phone || ''}
-                  disabled
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md bg-gray-50"
-                />
-              </div>
-            </div>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">Experience (Years)</label>
-                <input
-                  type="number"
-                  value={formData.experience_years}
-                  onChange={(e) => setFormData(prev => ({ ...prev, experience_years: parseInt(e.target.value) || 0 }))}
-                  disabled={!isEditing}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-orange-500 focus:border-orange-500"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">Service Radius (km)</label>
-                <input
-                  type="number"
-                  min="1"
-                  max="200"
-                  value={formData.service_radius_km}
-                  onChange={(e) => setFormData(prev => ({ ...prev, service_radius_km: parseInt(e.target.value) || 1 }))}
-                  disabled={!isEditing}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-orange-500 focus:border-orange-500"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">Trust Score</label>
-                <div className="flex items-center">
-                  <div className="flex-1 bg-gray-200 rounded-full h-2">
-                    <div 
-                      className="bg-green-600 h-2 rounded-full" 
-                      style={{ width: `${profile?.trust_score || 50}%` }}
-                    ></div>
-                  </div>
-                  <span className="ml-3 text-sm font-medium text-gray-700">{profile?.trust_score || 50}%</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Skills Section */}
-          <div className="mb-8">
-            <label className="block text-sm font-medium text-gray-700 mb-3">Skills</label>
-            <div className="flex flex-wrap gap-2 mb-3">
-              {formData.skills.map((skill, index) => (
-                <span
-                  key={index}
-                  className="inline-flex items-center px-3 py-1 rounded-full text-sm bg-orange-100 text-orange-800"
-                >
-                  {skill}
-                  {isEditing && (
-                    <button
-                      onClick={() => removeSkill(skill)}
-                      className="ml-2 text-orange-600 hover:text-orange-800"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  )}
-                </span>
-              ))}
-            </div>
-            {isEditing && (
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  placeholder="Add a skill..."
-                  className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:ring-orange-500 focus:border-orange-500"
-                  onKeyPress={(e) => {
-                    if (e.key === 'Enter') {
-                      addSkill(e.target.value);
-                      e.target.value = '';
-                    }
-                  }}
-                />
-                <button
-                  onClick={(e) => {
-                    const input = e.target.parentNode.querySelector('input');
-                    addSkill(input.value);
-                    input.value = '';
-                  }}
-                  className="px-4 py-2 bg-orange-600 text-white rounded-md hover:bg-orange-700"
-                >
-                  Add
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Stats */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            <div className="text-center p-4 bg-gray-50 rounded-lg">
-              <div className="text-2xl font-bold text-green-600">{profile?.completed_jobs || 0}</div>
-              <div className="text-sm text-gray-600">Jobs Completed</div>
-            </div>
-            <div className="text-center p-4 bg-gray-50 rounded-lg">
-              <div className="text-2xl font-bold text-yellow-600">{user?.rating_avg || 0}</div>
-              <div className="text-sm text-gray-600">Average Rating</div>
-            </div>
-            <div className="text-center p-4 bg-gray-50 rounded-lg">
-              <div className="text-2xl font-bold text-blue-600">{profile?.cancelled_jobs || 0}</div>
-              <div className="text-sm text-gray-600">Cancelled Jobs</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+// Customer Profile: saving refreshes the signed-in user so the header shows the new name and picture
+const CustomerProfilePage = () => {
+  const { refreshUser } = useAuth();
+  return <CustomerProfile onSaved={refreshUser} />;
 };
 
-// Bidding Component for Contractual Jobs
-const BiddingModal = ({ job, isOpen, onClose, onSuccess }) => {
-  const [bidData, setBidData] = useState({
-    bid_amount: job?.budget_amount || '',
-    visiting_charge: 0,
-    message: ''
-  });
-  const [loading, setLoading] = useState(false);
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setLoading(true);
-
-    try {
-      await axios.post(`${API}/jobs/${job.id}/bid`, bidData);
-      toast.success('Bid submitted successfully!');
-      onSuccess();
-      onClose();
-    } catch (error) {
-      toast.error(getErrorMessage(error, 'Failed to submit bid'));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  if (!isOpen) return null;
-
-  return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-      <div className="bg-white rounded-lg max-w-md w-full p-6">
-        <div className="flex justify-between items-center mb-4">
-          <h3 className="text-lg font-semibold">Place Your Bid</h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600">
-            <X className="w-6 h-6" />
-          </button>
-        </div>
-
-        <div className="mb-4 p-4 bg-gray-50 rounded-lg">
-          <h4 className="font-medium text-gray-900">{job?.title}</h4>
-          <p className="text-sm text-gray-600 mt-1">Budget: ₹{job?.budget_amount?.toLocaleString()}</p>
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-2">
-              Your Bid Amount *
-            </label>
-            <div className="relative">
-              <IndianRupee className="absolute left-3 top-3 w-5 h-5 text-gray-400" />
-              <input
-                type="number"
-                required
-                value={bidData.bid_amount}
-                onChange={(e) => setBidData(prev => ({ ...prev, bid_amount: parseFloat(e.target.value) || '' }))}
-                className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-lg focus:ring-orange-500 focus:border-orange-500"
-                placeholder="Enter your bid amount"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-2">
-              Site Visiting Charge (Optional)
-            </label>
-            <div className="relative">
-              <IndianRupee className="absolute left-3 top-3 w-5 h-5 text-gray-400" />
-              <input
-                type="number"
-                value={bidData.visiting_charge}
-                onChange={(e) => setBidData(prev => ({ ...prev, visiting_charge: parseFloat(e.target.value) || 0 }))}
-                className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-lg focus:ring-orange-500 focus:border-orange-500"
-                placeholder="0"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-2">
-              Message to Customer
-            </label>
-            <textarea
-              value={bidData.message}
-              onChange={(e) => setBidData(prev => ({ ...prev, message: e.target.value }))}
-              rows={3}
-              className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-orange-500 focus:border-orange-500"
-              placeholder="Tell the customer why you're the right choice..."
-            />
-          </div>
-
-          <div className="bg-orange-50 p-3 rounded-lg">
-            <div className="flex justify-between text-sm">
-              <span>Bid Amount:</span>
-              <span>₹{bidData.bid_amount?.toLocaleString() || 0}</span>
-            </div>
-            <div className="flex justify-between text-sm">
-              <span>Visiting Charge:</span>
-              <span>₹{bidData.visiting_charge?.toLocaleString() || 0}</span>
-            </div>
-            <div className="flex justify-between font-medium border-t pt-2 mt-2">
-              <span>Total:</span>
-              <span>₹{((bidData.bid_amount || 0) + (bidData.visiting_charge || 0)).toLocaleString()}</span>
-            </div>
-          </div>
-
-          <div className="flex gap-3">
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex-1 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={loading || !bidData.bid_amount}
-              className="flex-1 px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 disabled:opacity-50"
-            >
-              {loading ? 'Submitting...' : 'Submit Bid'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-};
+// Worker Profile: one unified profile (header, performance, professional, shop and working details)
+const WorkerProfile = () => <WorkerProfileView />;
 
 // Utility Component for Star Rating Display
 const StarRating = ({ rating, count, size = "sm", interactive = false, onRate = null }) => {
@@ -941,11 +614,14 @@ const JobDetails = () => {
   const { jobId } = useParams();
   const { user } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [job, setJob] = useState(null);
   const [applications, setApplications] = useState([]);
-  const [bids, setBids] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedTab, setSelectedTab] = useState('details');
+  // ?tab=bids opens the contractual bid comparison directly (e.g. from the dashboard)
+  const [selectedTab, setSelectedTab] = useState(
+    new URLSearchParams(location.search).get('tab') === 'bids' ? 'applicants' : 'details'
+  );
   const [showReviewModal, setShowReviewModal] = useState(false);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [reviewSubmitted, setReviewSubmitted] = useState(false);
@@ -966,20 +642,16 @@ const JobDetails = () => {
       const jobData = jobRes.data;
       setJob(jobData);
 
-      // Only the job owner (or an admin) may see who applied or bid
+      // Only the job owner (or an admin) may see who applied. Contractual bids are
+      // loaded by the bidding panel, which keeps quotations sealed until bidding closes.
       const canSeeOffers = user?.role === 'admin' || user?.id === jobData.customer_id;
-      if (canSeeOffers) {
-        if (jobData.type === 'daily') {
-          const appRes = await axios.get(`${API}/jobs/${jobId}/applications`);
-          setApplications(appRes.data);
-        } else {
-          const bidRes = await axios.get(`${API}/jobs/${jobId}/bids`);
-          setBids(bidRes.data);
-        }
+      if (canSeeOffers && jobData.type === 'daily') {
+        const appRes = await axios.get(`${API}/jobs/${jobId}/applications`);
+        setApplications(appRes.data);
       }
 
       // Once someone is hired, load the customer/worker pair (visible to those two only)
-      if (!['draft', 'open'].includes(jobData.status)) {
+      if (!['draft', 'open', 'bidding_closed', 'no_bids'].includes(jobData.status)) {
         try {
           const participantsRes = await axios.get(`${API}/jobs/${jobId}/participants`);
           setParticipants(participantsRes.data);
@@ -1062,6 +734,8 @@ const JobDetails = () => {
   const isAssignedWorker = user?.role === 'worker' && participants?.worker?.id === user.id;
   const canSeeOffers = isCustomer || user?.role === 'admin';
   const isHired = ['assigned', 'in_progress'].includes(job.status);
+  const isContract = job.type === 'contractual';
+  const isWorker = user?.role === 'worker';
   const agreedAmount = participants?.assignment?.final_amount;
   const hiredWorkerName = participants?.worker?.name || 'the worker';
   // Either party can report a problem once a worker has been hired
@@ -1090,19 +764,38 @@ const JobDetails = () => {
                   job.status === 'completed' ? 'bg-gray-100 text-gray-700' :
                   'bg-amber-50 text-amber-700'
                 }`}>
-                  {job.status.charAt(0).toUpperCase() + job.status.slice(1)}
+                  {isContract && job.status === 'open' ? 'Bidding Open' : jobStatusText(job.status).charAt(0).toUpperCase() + jobStatusText(job.status).slice(1)}
                 </span>
               </div>
               <h1 className="text-2xl sm:text-3xl font-bold text-gray-900 mb-2">{job.title}</h1>
               <div className="flex flex-wrap items-center gap-4 text-sm text-gray-500">
-                <span className="flex items-center"><MapPin className="w-4 h-4 mr-1" /> {job.location.address}</span>
-                <span className="flex items-center"><Clock className="w-4 h-4 mr-1" /> {job.preferred_time_window?.start} - {job.preferred_time_window?.end}</span>
+                <span className="flex items-center">
+                  <MapPin className="w-4 h-4 mr-1" /> {job.location?.address}
+                  {job.location?.is_approximate && <span className="ml-1 text-gray-400">(approximate area)</span>}
+                </span>
+                <span className="flex items-center"><Clock className="w-4 h-4 mr-1" /> {formatTimeRange(job.preferred_time_window?.start, job.preferred_time_window?.end)}</span>
               </div>
             </div>
-            <div className="text-left md:text-right">
-              <p className="text-3xl font-extrabold text-orange-600">₹{job.budget_amount.toLocaleString()}</p>
-              {job.is_budget_negotiable && <p className="text-sm font-medium text-emerald-600">Budget Negotiable</p>}
-            </div>
+            {isContract && (isBiddingJob(job) || !job.budget_amount) ? (
+              <div className="text-left md:text-right">
+                {agreedAmount ? (
+                  <>
+                    <p className="text-3xl font-extrabold text-orange-600">{formatINR(agreedAmount)}</p>
+                    <p className="text-sm font-medium text-gray-500">Accepted quotation</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-xl font-bold text-orange-600">Quotation-based</p>
+                    <p className="text-sm font-medium text-gray-500">Workers send their quotations</p>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="text-left md:text-right">
+                <p className="text-3xl font-extrabold text-orange-600">₹{job.budget_amount.toLocaleString()}</p>
+                {job.is_budget_negotiable && <p className="text-sm font-medium text-emerald-600">Budget Negotiable</p>}
+              </div>
+            )}
           </div>
           
           {/* Hired: the customer completes & pays; both parties can message each other */}
@@ -1134,11 +827,6 @@ const JobDetails = () => {
               </div>
             </div>
           )}
-
-        {/* Digital Scope Agreement Card */}
-        {job && (isHired || job.status === 'completed' || user?.role === 'admin') && (
-          <ScopeAgreementCard jobId={job.id} userRole={user?.role} currentUserId={user?.id} />
-        )}
 
           {/* Action Footer for Customer */}
           {isCustomer && job.status === 'completed' && !reviewSubmitted && (
@@ -1182,6 +870,16 @@ const JobDetails = () => {
           )}
         </div>
 
+        {/* Contractual jobs: the worker's bid, invitation and Submit Your Bid */}
+        {isContract && isWorker && (
+          <WorkerContractPanel job={job} onChanged={fetchJobDetails} />
+        )}
+
+        {/* Work location: exact details only for the owner and the currently hired worker
+            (the server checks the assignment on every request) */}
+        {isAssignedWorker && isHired && <JobWorkLocation key={job.id} job={job} viewer="worker" />}
+        {isCustomer && <JobWorkLocation key={job.id} job={job} viewer="owner" />}
+
         {/* Content Tabs */}
         <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
           <div className="border-b border-gray-100">
@@ -1189,7 +887,7 @@ const JobDetails = () => {
               {[
                 { id: 'details', name: 'Details', icon: FileText },
                 ...(canSeeOffers
-                  ? [{ id: 'applicants', name: job.type === 'daily' ? `Applicants (${applications.length})` : `Bids (${bids.length})`, icon: Users }]
+                  ? [{ id: 'applicants', name: job.type === 'daily' ? `Applicants (${applications.length})` : `Bids (${job.bids_count || 0})`, icon: Users }]
                   : [])
               ].map((tab) => (
                 <button
@@ -1216,6 +914,23 @@ const JobDetails = () => {
                   <p className="text-gray-600 leading-relaxed text-lg">{job.description}</p>
                 </div>
 
+                {job.workspace_video && (
+                  <div>
+                    <h3 className="text-lg font-bold text-gray-900 mb-4 flex items-center">
+                      <Video className="w-5 h-5 mr-2 text-orange-600" />
+                      Workspace Video
+                    </h3>
+                    <video
+                      src={assetUrl(job.workspace_video)}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="w-full max-h-[480px] rounded-xl border border-gray-100 bg-black shadow-sm"
+                      data-testid="job-workspace-video"
+                    />
+                  </div>
+                )}
+
                 {job.photos && job.photos.length > 0 && (
                   <div>
                     <h3 className="text-lg font-bold text-gray-900 mb-4 flex items-center">
@@ -1236,9 +951,11 @@ const JobDetails = () => {
                   </div>
                 )}
               </div>
+            ) : isContract ? (
+              <CustomerContractPanel job={job} readOnly={!isCustomer} onChanged={fetchJobDetails} />
             ) : (
               <div className="space-y-6">
-                {(job.type === 'daily' ? applications : bids).map((item) => (
+                {applications.map((item) => (
                   <div key={item.id} className={`p-4 sm:p-6 rounded-2xl border ${item.status === 'accepted' ? 'border-orange-200 bg-orange-50' : 'border-gray-100 hover:border-orange-200 transition-colors'}`}>
                     <div className="flex flex-col sm:flex-row justify-between items-start gap-4">
                       <div className="flex gap-4">
@@ -1261,9 +978,6 @@ const JobDetails = () => {
                         </div>
                       </div>
                       <div className="w-full sm:w-auto text-left sm:text-right">
-                        {job.type === 'contractual' && (
-                          <p className="text-2xl font-bold text-orange-600">₹{item.bid_amount?.toLocaleString()}</p>
-                        )}
                         <p className="text-sm text-gray-500">Submitted {new Date(item.created_at).toLocaleDateString()}</p>
                       </div>
                     </div>
@@ -1278,7 +992,7 @@ const JobDetails = () => {
                           onClick={() => handleAssignWorker(item.worker_id)}
                           className="w-full sm:w-auto px-6 py-2.5 bg-orange-600 text-white font-bold rounded-xl hover:bg-orange-700 shadow-md hover:shadow-lg transition-all"
                         >
-                          {job.type === 'daily' ? 'Hire This Worker' : 'Accept This Bid'}
+                          Hire This Worker
                         </button>
                       </div>
                     )}
@@ -1441,7 +1155,7 @@ const MyJobs = () => {
                     </span>
                     <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${getStatusColor(job.status)}`}>
                       {getStatusIcon(job.status)}
-                      <span className="ml-1 capitalize">{job.status}</span>
+                      <span className="ml-1 capitalize">{jobStatusText(job.status)}</span>
                     </span>
                   </div>
                   <p className="text-gray-600 mb-3 line-clamp-2">{job.description}</p>
@@ -1452,7 +1166,7 @@ const MyJobs = () => {
                     </div>
                     <div className="flex items-center">
                       <IndianRupee className="w-4 h-4 mr-1" />
-                      {job.budget_amount?.toLocaleString()}
+                      {job.type === 'contractual' ? jobPriceText(job).replace('₹', '') : job.budget_amount?.toLocaleString()}
                     </div>
                     <div className="flex items-center">
                       <Users className="w-4 h-4 mr-1" />
@@ -1507,64 +1221,25 @@ const PostJobForm = () => {
     title: '',
     description: '',
     category: 'skilled',
-    location: {
-      lat: 28.6139,
-      lng: 77.2090,
-      address: ''
-    },
+    // Chosen and confirmed on the map in step 3 (no default coordinates)
+    location: { ...EMPTY_LOCATION },
     preferred_time_window: {
       start: '09:00',
       end: '17:00'
     },
     budget_amount: '',
     is_budget_negotiable: false,
-    photos: []
+    photos: [],
+    // Contractual jobs: who provides materials and how long bidding stays open
+    material_responsibility: '',
+    bidding_duration_hours: ''
   });
   const [loading, setLoading] = useState(false);
-  const [uploadingImage, setUploadingImage] = useState(false);
-  const fileInputRef = useRef(null);
-
-  const handleImageUpload = async (e) => {
-    const files = Array.from(e.target.files);
-    if (files.length === 0) return;
-
-    setUploadingImage(true);
-    const newPhotos = [...jobData.photos];
-
-    try {
-      for (const file of files) {
-        if (file.size > 10 * 1024 * 1024) {
-          toast.error(`${file.name} is larger than 10MB`);
-          continue;
-        }
-        const formData = new FormData();
-        formData.append('file', file);
-        
-        const response = await axios.post(`${API}/upload`, formData, {
-          headers: { 'Content-Type': 'multipart/form-data' }
-        });
-        
-        newPhotos.push(response.data.url);
-      }
-      handleInputChange('photos', newPhotos);
-      if (newPhotos.length > jobData.photos.length) {
-        toast.success('Images uploaded successfully');
-      }
-    } catch (error) {
-      toast.error(getErrorMessage(error, 'Failed to upload images'));
-    } finally {
-      setUploadingImage(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = '';
-      }
-    }
-  };
-
-  const removePhoto = (index) => {
-    const newPhotos = [...jobData.photos];
-    newPhotos.splice(index, 1);
-    handleInputChange('photos', newPhotos);
-  };
+  const [workspaceVideo, setWorkspaceVideo] = useState(null);
+  const [videoUploading, setVideoUploading] = useState(false);
+  const submittingRef = useRef(false);
+  // A draft that was created but failed to publish; retrying publishes it instead of creating a duplicate
+  const draftJobIdRef = useRef(null);
 
   const categories = [
     { value: 'skilled', label: 'Skilled Work', icon: Wrench, desc: 'Plumbing, electrical, carpentry' },
@@ -1584,7 +1259,7 @@ const PostJobForm = () => {
       label: 'Contractual Job', 
       icon: Target, 
       desc: 'Project-based - workers bid with quotes',
-      features: ['Compare multiple bids', 'Negotiate prices', 'Project timeline']
+      features: ['Compare multiple bids', 'Workers send quotations', 'Project timeline']
     }
   ];
 
@@ -1607,20 +1282,40 @@ const PostJobForm = () => {
   };
 
   const handleSubmit = async () => {
+    if (submittingRef.current || videoUploading) return;
+    submittingRef.current = true;
     setLoading(true);
     try {
-      // Create job
-      const response = await axios.post(`${API}/jobs`, jobData);
-      const createdJob = response.data;
-      
+      if (!draftJobIdRef.current) {
+        const { material_responsibility, bidding_duration_hours, location: chosenLocation, ...rest } = jobData;
+        const { manual, ...location } = chosenLocation;
+        const common = { ...rest, location };
+        const payload = jobData.type === 'contractual'
+          ? {
+              // No fixed price for contractual jobs: workers send quotations
+              ...common,
+              budget_amount: undefined,
+              is_budget_negotiable: undefined,
+              material_responsibility,
+              bidding_duration_hours: Number(bidding_duration_hours)
+            }
+          : common;
+        const response = await axios.post(`${API}/jobs`, {
+          ...payload,
+          workspace_video: workspaceVideo?.url || null
+        });
+        draftJobIdRef.current = response.data.id;
+      }
+
       // Publish job immediately
-      await axios.put(`${API}/jobs/${createdJob.id}/publish`);
-      
+      await axios.put(`${API}/jobs/${draftJobIdRef.current}/publish`);
+
       toast.success('Job posted successfully!');
       navigate('/my-jobs');
     } catch (error) {
       toast.error(getErrorMessage(error, 'Failed to post job'));
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };
@@ -1630,9 +1325,12 @@ const PostJobForm = () => {
       case 1:
         return jobData.type && jobData.category;
       case 2:
-        return jobData.title && jobData.description;
+        return jobData.title && jobData.description && !videoUploading;
       case 3:
-        return jobData.location.address && jobData.budget_amount;
+        if (jobData.type === 'contractual') {
+          return isLocationReady(jobData.location) && jobData.material_responsibility && !validateBiddingHours(jobData.bidding_duration_hours);
+        }
+        return isLocationReady(jobData.location) && jobData.budget_amount;
       default:
         return true;
     }
@@ -1734,130 +1432,84 @@ const PostJobForm = () => {
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+          <label htmlFor="preferred-start-time" className="block text-sm font-medium text-gray-700 mb-2">
             Preferred Start Time
           </label>
-          <input
-            type="time"
+          <TimePickerField
+            id="preferred-start-time"
+            label="Preferred Start Time"
             value={jobData.preferred_time_window.start}
-            onChange={(e) => handleInputChange('preferred_time_window.start', e.target.value)}
+            onChange={(value) => handleInputChange('preferred_time_window.start', value)}
             className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
           />
         </div>
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+          <label htmlFor="preferred-end-time" className="block text-sm font-medium text-gray-700 mb-2">
             Preferred End Time
           </label>
-          <input
-            type="time"
+          <TimePickerField
+            id="preferred-end-time"
+            label="Preferred End Time"
             value={jobData.preferred_time_window.end}
-            onChange={(e) => handleInputChange('preferred_time_window.end', e.target.value)}
+            onChange={(value) => handleInputChange('preferred_time_window.end', value)}
             className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
           />
         </div>
       </div>
 
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">
-          Add Photos (Optional)
-        </label>
-        <div 
-          onClick={() => !uploadingImage && fileInputRef.current?.click()}
-          className={`border-2 border-dashed rounded-lg p-6 text-center cursor-pointer transition-colors ${uploadingImage ? 'border-orange-300 bg-orange-50' : 'border-gray-300 hover:border-orange-500'}`}
-        >
-          {uploadingImage ? (
-            <Loader2 className="w-12 h-12 mx-auto mb-4 text-orange-500 animate-spin" />
-          ) : (
-            <Camera className="w-12 h-12 mx-auto mb-4 text-gray-400" />
-          )}
-          <p className="text-gray-600 font-medium">{uploadingImage ? 'Uploading Photos...' : 'Click to upload photos of the work area'}</p>
-          <p className="text-sm text-gray-500 mt-1">PNG, JPG, WEBP up to 10MB</p>
-          <input 
-            type="file" 
-            multiple 
-            accept="image/*" 
-            className="hidden" 
-            ref={fileInputRef}
-            onChange={handleImageUpload}
-            disabled={uploadingImage}
-          />
-        </div>
-        {jobData.photos.length > 0 && (
-          <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4">
-            {jobData.photos.map((url, idx) => (
-              <div key={idx} className="relative group rounded-lg overflow-hidden border border-gray-200">
-                <img src={assetUrl(url)} alt={`Preview ${idx + 1}`} className="w-full h-24 object-cover" />
-                <button
-                  type="button"
-                  onClick={(e) => { e.stopPropagation(); removePhoto(idx); }}
-                  className="absolute top-1 right-1 bg-red-500 text-white rounded-full p-1 opacity-0 group-hover:opacity-100 transition-opacity focus:opacity-100 shadow-sm"
-                >
-                  <XCircle className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      <WorkspaceVideoUpload
+        value={workspaceVideo}
+        onChange={setWorkspaceVideo}
+        onUploadingChange={setVideoUploading}
+      />
     </div>
+  );
+
+  // Stable, so typing in other fields doesn't re-render the map
+  const handleLocationChange = useCallback(
+    (location) => setJobData((prev) => ({ ...prev, location })),
+    []
   );
 
   const renderStep3 = () => (
     <div className="space-y-6">
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">
-          Location *
-        </label>
-        <div className="relative">
-          <MapPin className="absolute left-3 top-3 w-5 h-5 text-gray-400" />
-          <input
-            type="text"
-            value={jobData.location.address}
-            onChange={(e) => handleInputChange('location.address', e.target.value)}
-            placeholder="Enter your location address"
-            className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
-          />
-        </div>
-        <p className="text-sm text-gray-500 mt-1">
-          📍 Google Maps integration will be added for precise location selection
+        <LocationPicker
+          value={jobData.location}
+          onChange={handleLocationChange}
+        />
+        <p className="text-xs text-gray-500 mt-2">
+          Workers see only the approximate area until you hire one. Only the hired worker gets the exact address.
         </p>
       </div>
 
-      <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">
-          Budget Amount *
-        </label>
-        <div className="relative">
-          <IndianRupee className="absolute left-3 top-3 w-5 h-5 text-gray-400" />
-          <input
-            type="number"
-            value={jobData.budget_amount}
-            onChange={(e) => handleInputChange('budget_amount', parseFloat(e.target.value) || '')}
-            placeholder={jobData.type === 'daily' ? 'Fixed amount' : 'Expected budget range'}
-            className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
-          />
-        </div>
-        {jobData.type === 'daily' ? (
+      {jobData.type === 'contractual' ? (
+        <ContractPostingFields
+          material={jobData.material_responsibility}
+          onMaterialChange={(value) => handleInputChange('material_responsibility', value)}
+          hours={jobData.bidding_duration_hours}
+          onHoursChange={(value) => handleInputChange('bidding_duration_hours', value)}
+        />
+      ) : (
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-2">
+            Budget Amount *
+          </label>
+          <div className="relative">
+            <IndianRupee className="absolute left-3 top-3 w-5 h-5 text-gray-400" />
+            <input
+              type="number"
+              value={jobData.budget_amount}
+              onChange={(e) => handleInputChange('budget_amount', parseFloat(e.target.value) || '')}
+              placeholder={jobData.type === 'daily' ? 'Fixed amount' : 'Expected budget range'}
+              className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent"
+            />
+          </div>
           <p className="text-sm text-gray-600 mt-1">
             💰 This will be the fixed amount workers see for this daily job
           </p>
-        ) : (
-          <div className="mt-3">
-            <label className="flex items-center">
-              <input
-                type="checkbox"
-                checked={jobData.is_budget_negotiable}
-                onChange={(e) => handleInputChange('is_budget_negotiable', e.target.checked)}
-                className="mr-2"
-              />
-              <span className="text-sm text-gray-700">Budget is negotiable</span>
-            </label>
-            <p className="text-sm text-gray-600 mt-1">
-              💡 Workers can bid above or below this amount for contractual jobs
-            </p>
-          </div>
-        )}
-      </div>
+        </div>
+      )}
 
       <div className="bg-orange-50 rounded-lg p-4">
         <h4 className="font-medium text-orange-800 mb-2">Job Summary</h4>
@@ -1865,8 +1517,19 @@ const PostJobForm = () => {
           <p><strong>Type:</strong> {jobTypes.find(t => t.value === jobData.type)?.label}</p>
           <p><strong>Category:</strong> {categories.find(c => c.value === jobData.category)?.label}</p>
           <p><strong>Title:</strong> {jobData.title}</p>
-          <p><strong>Budget:</strong> ₹{jobData.budget_amount}</p>
-          <p><strong>Location:</strong> {jobData.location.address}</p>
+          {jobData.type === 'contractual' ? (
+            <>
+              <p><strong>Materials:</strong> {jobData.material_responsibility === 'customer' ? 'Customer will provide materials' : jobData.material_responsibility === 'worker' ? 'Worker should provide materials' : '—'}</p>
+              <p><strong>Bidding Duration:</strong> {jobData.bidding_duration_hours ? `${jobData.bidding_duration_hours} hours` : '—'}</p>
+            </>
+          ) : (
+            <p><strong>Budget:</strong> ₹{jobData.budget_amount}</p>
+          )}
+          <p>
+            <strong>Location:</strong> {jobData.location.address || '—'}
+            {jobData.location.confirmed && <span className="ml-1 text-emerald-700">(confirmed on map)</span>}
+            {jobData.location.manual && jobData.location.address && <span className="ml-1 text-amber-700">(unverified address)</span>}
+          </p>
         </div>
       </div>
     </div>
@@ -1961,6 +1624,9 @@ const FindJobs = () => {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [biddingJob, setBiddingJob] = useState(null);
+  // Contractual jobs this worker has already bid on (one bid per job)
+  const [myBids, setMyBids] = useState({});
+  const now = useNow(30000);
   const [filters, setFilters] = useState({
     type: '',
     category: '',
@@ -1971,6 +1637,21 @@ const FindJobs = () => {
   useEffect(() => {
     fetchJobs();
   }, [filters]);
+
+  const fetchMyBids = useCallback(async () => {
+    try {
+      const response = await axios.get(`${API}/worker/applications`);
+      const bids = {};
+      response.data.filter((a) => a.type === 'contractual').forEach((a) => { bids[a.id] = a; });
+      setMyBids(bids);
+    } catch {
+      setMyBids({});
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchMyBids();
+  }, [fetchMyBids]);
 
   // Search, sorting and paging happen on the server so every open job is reachable
   const fetchJobs = async ({ append = false } = {}) => {
@@ -2060,18 +1741,29 @@ const FindJobs = () => {
           </div>
         )}
         <div className="text-right ml-4">
-          <div className="text-xl font-bold text-orange-600">₹{job.budget_amount.toLocaleString()}</div>
-          {job.is_budget_negotiable && (
-            <span className="text-xs text-green-600">Negotiable</span>
+          {job.type === 'contractual' && (isBiddingJob(job) || !job.budget_amount) ? (
+            <>
+              <div className="text-base font-bold text-orange-600 whitespace-nowrap">Quotation-based</div>
+              <span className="text-xs text-gray-500">Send your quote</span>
+            </>
+          ) : (
+            <>
+              <div className="text-xl font-bold text-orange-600">₹{job.budget_amount.toLocaleString()}</div>
+              {job.is_budget_negotiable && (
+                <span className="text-xs text-green-600">Negotiable</span>
+              )}
+            </>
           )}
         </div>
       </div>
+
+      {isBiddingJob(job) && <ContractCardDetails job={job} now={now} />}
 
       <div className="flex items-center text-sm text-gray-500 mb-4">
         <MapPin className="w-4 h-4 mr-1" />
         <span className="mr-4">{job.location?.address || 'Location not specified'}</span>
         <Clock className="w-4 h-4 mr-1" />
-        <span>{job.preferred_time_window?.start} - {job.preferred_time_window?.end}</span>
+        <span>{formatTimeRange(job.preferred_time_window?.start, job.preferred_time_window?.end)}</span>
       </div>
 
       <div className="flex items-center justify-between">
@@ -2087,22 +1779,33 @@ const FindJobs = () => {
             <Eye className="w-4 h-4 mr-2" />
             Details
           </button>
-          <button
-            onClick={() => handleApply(job.id, job.type)}
-            className="px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 transition-colors flex items-center"
-          >
-            {job.type === 'daily' ? (
-              <>
-                <Send className="w-4 h-4 mr-2" />
-                Apply Now
-              </>
-            ) : (
-              <>
-                <DollarSign className="w-4 h-4 mr-2" />
-                Place Bid
-              </>
-            )}
-          </button>
+          {job.type === 'contractual' && myBids[job.id] ? (
+            <button
+              onClick={() => navigate(`/jobs/${job.id}`)}
+              className="px-4 py-2 border border-orange-300 text-orange-700 bg-orange-50 rounded-lg hover:bg-orange-100 transition-colors flex items-center"
+              title={myBids[job.id].bid_status_label}
+            >
+              <CheckCircle className="w-4 h-4 mr-2" />
+              View Your Bid
+            </button>
+          ) : (
+            <button
+              onClick={() => handleApply(job.id, job.type)}
+              className="px-4 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 transition-colors flex items-center"
+            >
+              {job.type === 'daily' ? (
+                <>
+                  <Send className="w-4 h-4 mr-2" />
+                  Apply Now
+                </>
+              ) : (
+                <>
+                  <DollarSign className="w-4 h-4 mr-2" />
+                  Submit Your Bid
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -2210,13 +1913,15 @@ const FindJobs = () => {
         </div>
       )}
 
-      {/* Bidding Modal */}
-      <BiddingModal
-        key={biddingJob?.id || 'no-job'}
+      {/* Contractual quotation form (review before the one-time submission) */}
+      <BidQuotationModal
         job={biddingJob}
         isOpen={!!biddingJob}
         onClose={() => setBiddingJob(null)}
-        onSuccess={fetchJobs}
+        onSubmitted={() => {
+          fetchMyBids();
+          fetchJobs();
+        }}
       />
     </div>
   );
@@ -2235,8 +1940,21 @@ const AuthPage = () => {
   });
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [confirmTouched, setConfirmTouched] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const confirmPasswordRef = useRef(null);
   const { login } = useAuth();
   const navigate = useNavigate();
+
+  const confirmPasswordError = !isLogin && confirmTouched
+    ? getConfirmPasswordError(formData.password, confirmPassword)
+    : null;
+
+  const switchMode = (loginMode) => {
+    setIsLogin(loginMode);
+    setConfirmTouched(false);
+  };
 
   useEffect(() => {
     const handleRedirect = async () => {
@@ -2271,6 +1989,11 @@ const AuthPage = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!isLogin && getConfirmPasswordError(formData.password, confirmPassword)) {
+      setConfirmTouched(true);
+      confirmPasswordRef.current?.focus();
+      return;
+    }
     setLoading(true);
 
     try {
@@ -2342,6 +2065,7 @@ const AuthPage = () => {
       <div className="max-w-md w-full my-6">
         {/* Customer Portal Header Branding */}
         <div className="text-center mb-6">
+          <SanyuthLogo className="w-20 h-20 rounded-xl shadow-sm mx-auto mb-3" />
           <h1 className="text-4xl font-extrabold text-orange-600 tracking-tight">Sanyuth</h1>
           <p className="text-gray-600 font-medium text-sm mt-0.5">Customer Portal</p>
           <div className="inline-flex items-center px-3.5 py-1 rounded-full text-xs font-bold bg-orange-100 text-orange-800 border border-orange-200 mt-2.5">
@@ -2359,7 +2083,7 @@ const AuthPage = () => {
               className={`flex-1 py-2 px-4 rounded-lg text-sm font-bold transition-all ${
                 isLogin ? 'bg-white shadow-sm text-gray-900' : 'text-gray-500 hover:text-gray-700'
               }`}
-              onClick={() => setIsLogin(true)}
+              onClick={() => switchMode(true)}
             >
               Customer Login
             </button>
@@ -2368,7 +2092,7 @@ const AuthPage = () => {
               className={`flex-1 py-2 px-4 rounded-lg text-sm font-bold transition-all ${
                 !isLogin ? 'bg-white shadow-sm text-gray-900' : 'text-gray-500 hover:text-gray-700'
               }`}
-              onClick={() => setIsLogin(false)}
+              onClick={() => switchMode(false)}
             >
               Create Account
             </button>
@@ -2477,6 +2201,19 @@ const AuthPage = () => {
               </div>
             </div>
 
+            {!isLogin && (
+              <ConfirmPasswordField
+                ref={confirmPasswordRef}
+                id="customer-confirm-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                onBlur={() => confirmPassword && setConfirmTouched(true)}
+                error={confirmPasswordError}
+                showPassword={showConfirmPassword}
+                onToggleShow={() => setShowConfirmPassword(!showConfirmPassword)}
+              />
+            )}
+
             <button
               type="submit"
               disabled={loading}
@@ -2544,6 +2281,7 @@ const AuthPage = () => {
 // Dashboard Components (existing code - same as before)
 const CustomerDashboard = () => {
   const [jobs, setJobs] = useState([]);
+  const [mobileMissing, setMobileMissing] = useState(false);
   const [stats, setStats] = useState({
     totalJobs: 0,
     activeJobs: 0,
@@ -2554,6 +2292,10 @@ const CustomerDashboard = () => {
 
   useEffect(() => {
     fetchJobs();
+    // Google sign-in customers have no mobile number until they add one in My Profile
+    axios.get(`${API}/customers/profile`)
+      .then((r) => setMobileMissing(!!r.data.mobile_number_missing))
+      .catch(() => {});
   }, []);
 
   const fetchJobs = async () => {
@@ -2563,7 +2305,7 @@ const CustomerDashboard = () => {
       
       // Calculate stats
       const total = response.data.length;
-      const active = response.data.filter(job => ['open', 'assigned', 'in_progress'].includes(job.status)).length;
+      const active = response.data.filter(job => ['open', 'bidding_closed', 'assigned', 'in_progress'].includes(job.status)).length;
       const completed = response.data.filter(job => job.status === 'completed').length;
       const totalApps = response.data.reduce((sum, job) => sum + job.applications_count + job.bids_count, 0);
       
@@ -2584,6 +2326,12 @@ const CustomerDashboard = () => {
         <h1 className="text-2xl font-bold text-gray-900 mb-2">Customer Dashboard</h1>
         <p className="text-gray-600">Manage your job postings and track applications</p>
       </div>
+
+      {mobileMissing && (
+        <div className="mb-8">
+          <MobileNumberReminder onAction={() => navigate('/my-profile')} actionLabel="Complete Profile" />
+        </div>
+      )}
 
       {/* Stats Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
@@ -2661,8 +2409,18 @@ const CustomerDashboard = () => {
             <MessageCircle className="w-4 h-4 mr-2" />
             View Messages
           </button>
+          <button 
+            onClick={() => navigate('/announcements')}
+            className="flex items-center px-4 py-2 border border-gray-300 text-gray-700 rounded-md hover:bg-gray-50 transition-colors"
+          >
+            <Megaphone className="w-4 h-4 mr-2" />
+            View Announcements
+          </button>
         </div>
       </div>
+
+      {/* Bids received for each contractual job */}
+      <ContractBidsDashboardCard jobs={jobs} onOpen={(job) => navigate(`/jobs/${job.id}?tab=bids`)} />
 
       {/* Recent Jobs */}
       <div className="bg-white rounded-lg shadow-sm border border-orange-100">
@@ -2705,7 +2463,7 @@ const CustomerDashboard = () => {
                     </div>
                     <div className="flex items-center text-sm text-gray-500">
                       <IndianRupee className="w-4 h-4 mr-1" />
-                      {job.budget_amount}
+                      {job.type === 'contractual' ? jobPriceText(job).replace('₹', '') : job.budget_amount}
                     </div>
                     <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
                       job.status === 'open' ? 'bg-green-100 text-green-800' :
@@ -2713,7 +2471,7 @@ const CustomerDashboard = () => {
                       job.status === 'completed' ? 'bg-gray-100 text-gray-800' :
                       'bg-yellow-100 text-yellow-800'
                     }`}>
-                      {job.status}
+                      {jobStatusText(job.status)}
                     </span>
                   </div>
                 </div>
@@ -2754,12 +2512,18 @@ const WorkerDashboard = () => {
       appliedJobs: 0,
       activeJobs: 0,
       profileCompletion: 85,
-    },
-    recentApplications: []
+    }
   });
 
   useEffect(() => {
     fetchDashboardData();
+  }, []);
+
+  const { user } = useAuth();
+  const [workerProfile, setWorkerProfile] = useState(null);
+
+  useEffect(() => {
+    axios.get(`${API}/workers/profile`).then((r) => setWorkerProfile(r.data)).catch(() => {});
   }, []);
 
   const fetchDashboardData = async () => {
@@ -2791,7 +2555,46 @@ const WorkerDashboard = () => {
   return (
     <div className="p-6 max-w-6xl mx-auto">
       <h1 className="text-2xl font-bold text-gray-900 mb-6">Worker Dashboard</h1>
-      
+
+      {workerProfile && (
+        <div className="bg-white p-6 rounded-lg shadow-sm border mb-8 flex flex-col sm:flex-row sm:items-center gap-4" data-testid="worker-profile-summary">
+          {workerProfile.profile_photo_url ? (
+            <img src={assetUrl(workerProfile.profile_photo_url)} alt="Profile" className="w-16 h-16 rounded-full object-cover border-2 border-orange-200 flex-shrink-0" />
+          ) : (
+            <UserCircle className="w-16 h-16 text-gray-300 flex-shrink-0" />
+          )}
+          <div className="flex-1 min-w-0">
+            <h2 className="text-lg font-semibold text-gray-900">{user?.name}</h2>
+            {workerProfile.worker_type ? (
+              <>
+                <p className="text-gray-600 text-sm">
+                  {[
+                    workerProfile.worker_type === 'shop_based' ? 'Shop-Based Worker' : 'Freelancer',
+                    [workerProfile.city, workerProfile.state].filter(Boolean).join(', ')
+                  ].filter(Boolean).join(' · ')}
+                </p>
+                <div className="flex flex-wrap gap-1.5 mt-2" data-testid="dashboard-skills">
+                  {[workerProfile.primary_skill, ...(workerProfile.additional_skills || [])].filter(Boolean).map((skill, i) => (
+                    <span key={skill} className={`px-2.5 py-0.5 rounded-full text-xs ${i === 0 ? 'bg-orange-600 text-white' : 'bg-orange-100 text-orange-800'}`}>
+                      {skill}
+                    </span>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <p className="text-gray-600 text-sm">Add your skills, location and work details so customers know what you do.</p>
+            )}
+            {workerProfile.shop_name && <p className="text-sm text-gray-500">{workerProfile.shop_name}</p>}
+          </div>
+          <button
+            onClick={() => navigate('/profile')}
+            className="border border-gray-300 text-gray-700 py-2 px-4 rounded-md hover:bg-gray-50 transition-colors"
+          >
+            View Profile
+          </button>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
         <div className="bg-white p-6 rounded-lg shadow-sm border">
           <div className="flex items-center justify-between mb-4">
@@ -2816,7 +2619,7 @@ const WorkerDashboard = () => {
           <p className="text-3xl font-bold text-blue-600">{data.stats.appliedJobs}</p>
           <p className="text-gray-600 text-sm mb-4">Total applications & bids</p>
           <button 
-            onClick={() => document.getElementById('recent-apps')?.scrollIntoView({ behavior: 'smooth' })}
+            onClick={() => navigate('/my-applications')}
             className="w-full border border-gray-300 text-gray-700 py-2 px-4 rounded-md hover:bg-gray-50 transition-colors"
           >
             View Applications
@@ -2845,49 +2648,7 @@ const WorkerDashboard = () => {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-        {/* Recent Applications Section */}
-        <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
-          <div className="px-6 py-4 border-b border-gray-100 flex justify-between items-center bg-gray-50">
-            <h2 className="text-lg font-bold text-gray-900">Recent Applications</h2>
-            <button 
-              onClick={() => navigate('/my-applications')}
-              className="text-sm text-orange-600 font-semibold hover:text-orange-700"
-            >
-              View All
-            </button>
-          </div>
-          <div className="divide-y divide-gray-100">
-            {data.recentApplications && data.recentApplications.map((app) => (
-              <div 
-                key={app.id} 
-                className="p-4 hover:bg-gray-50 transition-colors cursor-pointer group"
-                onClick={() => navigate(`/jobs/${app.id}`)}
-              >
-                <div className="flex justify-between items-center">
-                  <div>
-                    <h3 className="font-bold text-gray-900 group-hover:text-orange-600 transition-colors">{app.title}</h3>
-                    <div className="flex items-center gap-3 mt-1">
-                      <span className="text-sm text-gray-500">₹{app.budget_amount?.toLocaleString()}</span>
-                      <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase ${
-                        app.application_status === 'accepted' ? 'bg-green-100 text-green-700' :
-                        app.application_status === 'rejected' ? 'bg-red-100 text-red-700' :
-                        'bg-blue-100 text-blue-700'
-                      }`}>
-                        {app.application_status}
-                      </span>
-                    </div>
-                  </div>
-                  <ChevronRight className="w-5 h-5 text-gray-300 group-hover:text-orange-400 group-hover:translate-x-1 transition-all" />
-                </div>
-              </div>
-            ))}
-            {(!data.recentApplications || data.recentApplications.length === 0) && (
-              <div className="p-8 text-center text-gray-500 italic">
-                You haven't applied to any jobs yet.
-              </div>
-            )}
-          </div>
-        </div>
+        <RecentAnnouncements />
 
         {/* Recent Reviews Section */}
         <div className="bg-white rounded-lg shadow-sm border overflow-hidden">
@@ -2933,6 +2694,16 @@ const WorkerDashboard = () => {
   );
 };
 
+// Short chip text for contractual bid statuses (daily application statuses are shown as before)
+const BID_STATUS_SHORT = {
+  pending: 'Submitted',
+  selected: 'Selected',
+  accepted: 'Accepted',
+  rejected: 'Not selected',
+  expired: 'Expired',
+  declined: 'Declined'
+};
+
 // My Applications (Worker View)
 const MyApplications = () => {
   const navigate = useNavigate();
@@ -2956,7 +2727,10 @@ const MyApplications = () => {
   const statusStyles = {
     accepted: 'bg-green-100 text-green-700',
     rejected: 'bg-red-100 text-red-700',
-    pending: 'bg-blue-100 text-blue-700'
+    pending: 'bg-blue-100 text-blue-700',
+    selected: 'bg-amber-100 text-amber-800',
+    expired: 'bg-red-100 text-red-700',
+    declined: 'bg-gray-100 text-gray-700'
   };
 
   return (
@@ -2990,13 +2764,16 @@ const MyApplications = () => {
               <div>
                 <h3 className="font-bold text-gray-900">{app.title}</h3>
                 <div className="flex items-center gap-3 mt-1 text-sm text-gray-500">
-                  <span>₹{app.budget_amount?.toLocaleString()}</span>
+                  <span>{app.my_quotation != null ? `Your quote ${formatINR(app.my_quotation)}` : `₹${app.budget_amount?.toLocaleString()}`}</span>
                   <span className="capitalize">{app.type} job</span>
                   <span>Applied {new Date(app.applied_at).toLocaleDateString()}</span>
                 </div>
+                {app.bid_status_label && (
+                  <p className="text-sm text-gray-600 mt-1">{app.bid_status_label}</p>
+                )}
               </div>
               <span className={`text-xs px-2 py-1 rounded-full font-bold uppercase ${statusStyles[app.application_status] || statusStyles.pending}`}>
-                {app.application_status}
+                {BID_STATUS_SHORT[app.application_status] && app.my_quotation != null ? BID_STATUS_SHORT[app.application_status] : app.application_status}
               </span>
             </div>
           ))}
@@ -3032,8 +2809,10 @@ const AppLayout = ({ children }) => {
 };
 
 // Protected Route Component
-const ProtectedRoute = ({ children, requiredRole }) => {
+// standalone: render without the dashboard layout (sidebar and header)
+const ProtectedRoute = ({ children, requiredRole, standalone = false }) => {
   const { user, loading } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -3051,7 +2830,20 @@ const ProtectedRoute = ({ children, requiredRole }) => {
     return <Navigate to="/dashboard" replace />;
   }
 
-  return <AppLayout>{children}</AppLayout>;
+  // New workers finish the Worker Profile Setup before using the rest of the portal
+  if (user.role === 'worker' && user.worker_profile_setup_completed === false && !location.pathname.startsWith(WORKER_SETUP_PATH)) {
+    return <Navigate to={WORKER_SETUP_PATH} replace />;
+  }
+
+  return standalone ? children : <AppLayout>{children}</AppLayout>;
+};
+
+const WorkerProfileSetupPage = () => {
+  const { user, refreshUser, logout } = useAuth();
+  if (user?.worker_profile_setup_completed !== false) {
+    return <Navigate to="/dashboard" replace />;
+  }
+  return <WorkerProfileSetup onCompleted={refreshUser} onLogout={logout} />;
 };
 
 // Main App Component
@@ -3062,6 +2854,7 @@ function App() {
     return (
       <div className="flex items-center justify-center h-screen bg-gradient-to-br from-orange-50 to-amber-50">
         <div className="text-center">
+          <SanyuthLogo className="w-16 h-16 rounded-xl shadow-sm mx-auto mb-4" />
           <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-orange-600 mx-auto mb-4"></div>
           <h2 className="text-xl font-semibold text-orange-600">Sanyuth</h2>
           <p className="text-gray-600">Loading...</p>
@@ -3075,6 +2868,7 @@ function App() {
     return (
       <div className="flex items-center justify-center h-screen bg-gradient-to-br from-orange-50 to-amber-50">
         <div className="text-center max-w-sm px-4">
+          <SanyuthLogo className="w-16 h-16 rounded-xl shadow-sm mx-auto mb-3" />
           <h2 className="text-xl font-semibold text-orange-600 mb-2">Sanyuth</h2>
           <p className="text-gray-600 mb-6">We couldn't reach the server. Please check your connection.</p>
           <div className="flex gap-3 justify-center">
@@ -3158,6 +2952,15 @@ function App() {
             }
           />
 
+          <Route
+            path="/my-profile"
+            element={
+              <ProtectedRoute requiredRole="customer">
+                <CustomerProfilePage />
+              </ProtectedRoute>
+            }
+          />
+
           {/* Worker Routes */}
           <Route
             path="/find-jobs"
@@ -3173,6 +2976,24 @@ function App() {
             element={
               <ProtectedRoute requiredRole="worker">
                 <WorkerProfile />
+              </ProtectedRoute>
+            }
+          />
+
+          {/* Worker Profile Setup wizard and its Review page (outside the dashboard layout) */}
+          <Route
+            path={WORKER_SETUP_PATH}
+            element={
+              <ProtectedRoute requiredRole="worker" standalone>
+                <WorkerProfileSetupPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path={`${WORKER_SETUP_PATH}/review`}
+            element={
+              <ProtectedRoute requiredRole="worker" standalone>
+                <WorkerProfileSetupPage />
               </ProtectedRoute>
             }
           />
@@ -3215,6 +3036,15 @@ function App() {
           />
 
           <Route
+            path="/admin/support"
+            element={
+              <ProtectedRoute requiredRole="admin">
+                <AdminSupportTickets />
+              </ProtectedRoute>
+            }
+          />
+
+          <Route
             path="/admin/analytics"
             element={
               <ProtectedRoute requiredRole="admin">
@@ -3241,6 +3071,25 @@ function App() {
             }
           />
 
+          <Route
+            path="/admin/announcements"
+            element={
+              <ProtectedRoute requiredRole="admin">
+                <AdminAnnouncements />
+              </ProtectedRoute>
+            }
+          />
+
+          {/* Announcements (customers and workers) */}
+          <Route
+            path="/announcements"
+            element={
+              <ProtectedRoute>
+                {user?.role === 'admin' ? <Navigate to="/admin/announcements" replace /> : <AnnouncementsPage />}
+              </ProtectedRoute>
+            }
+          />
+
           {/* Worker Verification Route */}
           <Route
             path="/identity-verification"
@@ -3251,22 +3100,12 @@ function App() {
             }
           />
 
-          {/* 5 New Feature Routes */}
-          {/* Feature Routes */}
+          {/* Help Center (customers and workers) */}
           <Route
-            path="/add-address"
+            path="/help"
             element={
-              <ProtectedRoute requiredRole="customer">
-                <FamilyMode />
-              </ProtectedRoute>
-            }
-          />
-
-          <Route
-            path="/family-mode"
-            element={
-              <ProtectedRoute requiredRole="customer">
-                <FamilyMode />
+              <ProtectedRoute>
+                {user?.role === 'admin' ? <Navigate to="/admin/support" replace /> : <HelpCenter user={user} />}
               </ProtectedRoute>
             }
           />

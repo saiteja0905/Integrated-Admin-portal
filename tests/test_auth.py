@@ -1,3 +1,6 @@
+import asyncio
+
+import server
 from tests.helpers import DEMO_ADMIN, DEMO_CUSTOMER, DEMO_WORKER, login, register
 
 
@@ -24,6 +27,23 @@ def test_register_normalizes_phone_and_blocks_duplicates(client):
 def test_register_rejects_short_password(client):
     response = register(client, password="123")
     assert response.status_code == 422
+
+
+def test_register_never_stores_a_confirm_password_value(client):
+    # The registration forms check "Confirm Password" in the browser and never send it,
+    # but a stray field must still be ignored rather than stored.
+    response = register(client, phone="9000000005", password="secret123", confirm_password="secret123")
+    assert response.status_code == 200, response.text
+    assert "confirm_password" not in response.json()["user"]
+
+    stored = asyncio.run(server.db.users.find_one({"phone": "9000000005"}))
+    assert not any("confirm" in key for key in stored)
+    assert "password" not in stored
+    assert stored["password_hash"] != "secret123"
+    assert server.pwd_context.verify("secret123", stored["password_hash"])
+
+    login_response = client.post("/api/auth/login", json={"phone": "9000000005", "password": "secret123"})
+    assert login_response.status_code == 200
 
 
 def test_register_rejects_duplicate_email(client):

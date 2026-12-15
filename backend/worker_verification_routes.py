@@ -108,10 +108,14 @@ class OverallVerificationStatus(str):
 # PYDANTIC MODELS
 # =============================================================================
 
+# Live photos are saved by upload-doc as "<uuid4>.<ext>"; only such names can be submitted,
+# so a submission can never point at another file on the server
+LIVE_PHOTO_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+UPLOADED_PHOTO_NAME = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|jpeg|png|webp)$")
+
+
 class WorkerVerificationSubmit(BaseModel):
     aadhaar_number: str
-    labour_certificate_filename: str
-    labour_certificate_name: str
     live_photo_filename: str
 
     @field_validator("aadhaar_number")
@@ -122,6 +126,13 @@ class WorkerVerificationSubmit(BaseModel):
             raise ValueError("Aadhaar number must contain exactly 12 digits.")
         return digits
 
+    @field_validator("live_photo_filename")
+    @classmethod
+    def uploaded_photo_only(cls, value):
+        if not UPLOADED_PHOTO_NAME.match(value or ""):
+            raise ValueError("Upload your Live Photograph again.")
+        return value
+
 class WorkerVerificationStatusResponse(BaseModel):
     id: Optional[str] = None
     worker_id: str
@@ -130,8 +141,6 @@ class WorkerVerificationStatusResponse(BaseModel):
     stage2_status: Optional[str] = None
     is_verified: bool = False
     aadhaar_last_four: Optional[str] = None
-    labour_certificate_name: Optional[str] = None
-    labour_certificate_url: Optional[str] = None
     live_photo_url: Optional[str] = None
     rejection_reason: Optional[str] = None
     submitted_at: Optional[datetime] = None
@@ -151,7 +160,7 @@ class ScheduleAppointmentRequest(BaseModel):
     officer_phone: str = Field(..., min_length=5, max_length=30)
     officer_photo_url: Optional[str] = Field(None, max_length=500)
     instructions: Optional[str] = Field(
-        default="Please bring your original physical Aadhaar card, physical Labour Certificate, and government photo ID.",
+        default="Please bring your original physical Aadhaar card and a government photo ID.",
         max_length=1000
     )
     admin_notes: Optional[str] = Field(None, max_length=1000)
@@ -202,6 +211,14 @@ def normalize_time_str(t: str) -> str:
         except Exception:
             return clean[:5]
     return clean
+
+def time_12h(value: str) -> str:
+    """'14:30' -> '2:30 PM' for messages shown to workers. Stored times stay HH:MM (24-hour)."""
+    try:
+        hours, minutes = (int(part) for part in (value or "").split(":")[:2])
+    except ValueError:
+        return value
+    return f"{hours % 12 or 12}:{minutes:02d} {'PM' if hours >= 12 else 'AM'}"
 
 def validate_appointment_schedule(appointment_date_str: str, start_time_str: str, end_time_str: str):
     """Validates appointment date and time window with timezone leeway."""
@@ -315,6 +332,19 @@ async def send_worker_notification(db, worker_id: str, title: str, message: str,
     }
     await db.notifications.insert_one(notification_doc)
 
+def photo_file_response(filename: Optional[str]) -> FileResponse:
+    """Streams a stored live photograph with its real image type. Only files inside the
+    private verification folder are ever served."""
+    if not filename:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    private_dir = get_private_dir().resolve()
+    file_path = (private_dir / filename).resolve()
+    if private_dir not in file_path.parents or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Document file does not exist.")
+    file_ext = file_path.suffix.lower()
+    media_type = {".png": "image/png", ".webp": "image/webp"}.get(file_ext, "image/jpeg")
+    return FileResponse(file_path, media_type=media_type, filename=f"live_photo{file_ext}")
+
 async def log_audit(db, action: str, user_id: str, admin_id: Optional[str] = None, details: Optional[Dict[str, Any]] = None):
     now = datetime.now(timezone.utc)
     audit_doc = {
@@ -333,16 +363,16 @@ async def log_audit(db, action: str, user_id: str, admin_id: Optional[str] = Non
 
 @worker_verification_router.post("/worker/verification/upload-doc")
 async def upload_verification_doc(
-    doc_type: str = Query(..., description="labour_certificate or live_photo"),
+    doc_type: str = Query(..., description="live_photo"),
     file: UploadFile = File(...),
     current_user: Any = Depends(get_current_user_dep())
 ):
-    """Securely upload sensitive verification file into private storage."""
+    """Securely upload the worker's live photograph into private storage."""
     if current_user.role != "worker":
         raise HTTPException(status_code=403, detail="Only workers can upload verification documents.")
 
-    if doc_type not in ("labour_certificate", "live_photo"):
-        raise HTTPException(status_code=400, detail="Invalid doc_type. Expected 'labour_certificate' or 'live_photo'.")
+    if doc_type != "live_photo":
+        raise HTTPException(status_code=400, detail="Invalid doc_type. Expected 'live_photo'.")
 
     file_ext = os.path.splitext(file.filename or "")[1].lower()
 
@@ -353,18 +383,13 @@ async def upload_verification_doc(
     if len(content) > 10 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="File too large. Maximum size is 10MB.")
 
-    if doc_type == "labour_certificate":
-        if file_ext != ".pdf" or not content.startswith(b"%PDF"):
-            raise HTTPException(status_code=400, detail="Labour certificate must be a valid PDF file.")
-    elif doc_type == "live_photo":
-        allowed_exts = (".jpg", ".jpeg", ".png", ".webp")
-        is_valid_image = (
-            content.startswith(b"\xff\xd8\xff") or
-            content.startswith(b"\x89PNG\r\n\x1a\n") or
-            (content[:4] == b"RIFF" and content[8:12] == b"WEBP")
-        )
-        if file_ext not in allowed_exts or not is_valid_image:
-            raise HTTPException(status_code=400, detail="Live photo must be a valid JPG, PNG, or WEBP image.")
+    is_valid_image = (
+        content.startswith(b"\xff\xd8\xff") or
+        content.startswith(b"\x89PNG\r\n\x1a\n") or
+        (content[:4] == b"RIFF" and content[8:12] == b"WEBP")
+    )
+    if file_ext not in LIVE_PHOTO_EXTENSIONS or not is_valid_image:
+        raise HTTPException(status_code=400, detail="Live photo must be a valid JPG, PNG, or WEBP image.")
 
     safe_filename = f"{uuid.uuid4()}{file_ext}"
     private_dir = get_private_dir()
@@ -375,7 +400,7 @@ async def upload_verification_doc(
 
     return {
         "filename": safe_filename,
-        "original_name": file.filename or ("labour_certificate.pdf" if doc_type == "labour_certificate" else "live_photo.jpg")
+        "original_name": file.filename or "live_photo.jpg"
     }
 
 
@@ -391,11 +416,7 @@ async def submit_worker_verification(
     db = get_db()
     private_dir = get_private_dir()
 
-    cert_path = private_dir / payload.labour_certificate_filename
     photo_path = private_dir / payload.live_photo_filename
-
-    if not cert_path.is_file():
-        raise HTTPException(status_code=400, detail="Uploaded Labour Certificate file not found. Please upload again.")
     if not photo_path.is_file():
         raise HTTPException(status_code=400, detail="Uploaded Live Photograph file not found. Please upload again.")
 
@@ -403,8 +424,10 @@ async def submit_worker_verification(
     aadhaar_last_four = normalized_aadhaar[-4:]
     aadhaar_encrypted = encrypt_aadhaar(normalized_aadhaar)
 
-    worker_profile = await db.worker_profiles.find_one({"user_id": current_user.id})
-    skills = worker_profile.get("skills", []) if worker_profile else []
+    worker_profile = await db.worker_profiles.find_one({"user_id": current_user.id}) or {}
+    # Profiles from the setup wizard store a primary skill and additional skills; older ones a skills list
+    skills = [s for s in [worker_profile.get("primary_skill"), *(worker_profile.get("additional_skills") or [])] if s]
+    skills = skills or list(worker_profile.get("skills") or [])
     trade_summary = ", ".join(skills) if skills else "General Service Worker"
 
     existing_verif = await db.worker_verifications.find_one({"worker_id": current_user.id})
@@ -419,9 +442,10 @@ async def submit_worker_verification(
         "worker_trade": trade_summary,
         "aadhaar_last_four": aadhaar_last_four,
         "aadhaar_encrypted": aadhaar_encrypted,
-        "labour_certificate_filename": payload.labour_certificate_filename,
-        "labour_certificate_name": payload.labour_certificate_name,
         "live_photo_filename": payload.live_photo_filename,
+        # Labour Certificates are no longer collected; keep what an older record already holds
+        **{key: existing_verif[key] for key in ("labour_certificate_filename", "labour_certificate_name")
+           if existing_verif and key in existing_verif},
         "status": OverallVerificationStatus.PENDING_VERIFICATION,
         "stage1_status": Stage1Status.PENDING_REVIEW,
         "stage2_status": Stage2Status.NOT_SCHEDULED,
@@ -461,8 +485,6 @@ async def submit_worker_verification(
         stage2_status=Stage2Status.NOT_SCHEDULED,
         is_verified=False,
         aadhaar_last_four=aadhaar_last_four,
-        labour_certificate_name=payload.labour_certificate_name,
-        labour_certificate_url="/api/worker/verification/document/labour_certificate",
         live_photo_url="/api/worker/verification/document/live_photo",
         submitted_at=now,
         appointment=None
@@ -512,8 +534,6 @@ async def get_worker_verification_status(
         stage2_status=verif.get("stage2_status", Stage2Status.NOT_SCHEDULED),
         is_verified=is_fully_verified,
         aadhaar_last_four=verif.get("aadhaar_last_four"),
-        labour_certificate_name=verif.get("labour_certificate_name"),
-        labour_certificate_url="/api/worker/verification/document/labour_certificate",
         live_photo_url="/api/worker/verification/document/live_photo",
         rejection_reason=verif.get("rejection_reason"),
         submitted_at=verif.get("submitted_at"),
@@ -527,8 +547,8 @@ async def get_worker_verification_document(
     doc_type: str,
     current_user: Any = Depends(get_current_user_dep())
 ):
-    """Securely stream/download worker verification document for the logged-in worker."""
-    if doc_type not in ("labour_certificate", "live_photo"):
+    """Securely stream the logged-in worker's own live photograph."""
+    if doc_type != "live_photo":
         raise HTTPException(status_code=400, detail="Invalid document type.")
 
     db = get_db()
@@ -536,17 +556,7 @@ async def get_worker_verification_document(
     if not verif:
         raise HTTPException(status_code=404, detail="No verification record found.")
 
-    filename = verif.get("labour_certificate_filename") if doc_type == "labour_certificate" else verif.get("live_photo_filename")
-    if not filename:
-        raise HTTPException(status_code=404, detail="Document not found.")
-
-    private_dir = get_private_dir()
-    file_path = private_dir / filename
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="Document file does not exist.")
-
-    media_type = "application/pdf" if doc_type == "labour_certificate" else "image/jpeg"
-    return FileResponse(file_path, media_type=media_type, filename=verif.get("labour_certificate_name") if doc_type == "labour_certificate" else "live_photo.jpg")
+    return photo_file_response(verif.get("live_photo_filename"))
 
 
 # =============================================================================
@@ -611,7 +621,6 @@ async def list_admin_worker_verifications(
             "worker_phone": v.get("worker_phone", ""),
             "worker_trade": v.get("worker_trade", "General"),
             "aadhaar_last_four": v.get("aadhaar_last_four", "XXXX"),
-            "labour_certificate_name": v.get("labour_certificate_name", "labour_certificate.pdf"),
             "status": v.get("status", OverallVerificationStatus.PENDING_VERIFICATION),
             "stage1_status": v.get("stage1_status", Stage1Status.PENDING_REVIEW),
             "stage2_status": v.get("stage2_status", Stage2Status.NOT_SCHEDULED),
@@ -687,8 +696,6 @@ async def get_admin_worker_verification_detail(
         "worker_phone": v.get("worker_phone", ""),
         "worker_trade": v.get("worker_trade", "General"),
         "aadhaar_masked": f"XXXX XXXX {v.get('aadhaar_last_four', 'XXXX')}",
-        "labour_certificate_name": v.get("labour_certificate_name", "labour_certificate.pdf"),
-        "labour_certificate_url": f"/api/admin/worker-verifications/{verification_id}/document/labour_certificate",
         "live_photo_url": f"/api/admin/worker-verifications/{verification_id}/document/live_photo",
         "status": v.get("status", OverallVerificationStatus.PENDING_VERIFICATION),
         "stage1_status": v.get("stage1_status", Stage1Status.PENDING_REVIEW),
@@ -711,7 +718,7 @@ async def get_admin_verification_document(
     """Admin endpoint to securely view/download verification document. Supports Bearer header or token query parameter."""
     await verify_admin_access(request, token)
 
-    if doc_type not in ("labour_certificate", "live_photo"):
+    if doc_type != "live_photo":
         raise HTTPException(status_code=400, detail="Invalid document type.")
 
     db = get_db()
@@ -719,25 +726,7 @@ async def get_admin_verification_document(
     if not v:
         raise HTTPException(status_code=404, detail="Verification record not found.")
 
-    filename = v.get("labour_certificate_filename") if doc_type == "labour_certificate" else v.get("live_photo_filename")
-    if not filename:
-        raise HTTPException(status_code=404, detail="Document not found.")
-
-    private_dir = get_private_dir()
-    file_path = private_dir / filename
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="Document file does not exist.")
-
-    file_ext = os.path.splitext(filename)[1].lower()
-    if doc_type == "labour_certificate":
-        media_type = "application/pdf"
-    elif file_ext in (".png", ".webp"):
-        media_type = f"image/{file_ext[1:]}"
-    else:
-        media_type = "image/jpeg"
-
-    download_name = v.get("labour_certificate_name") if doc_type == "labour_certificate" else f"live_photo{file_ext}"
-    return FileResponse(file_path, media_type=media_type, filename=download_name)
+    return photo_file_response(v.get("live_photo_filename"))
 
 
 # =============================================================================
@@ -923,7 +912,7 @@ async def schedule_in_person_verification(
         "officer_name": payload.officer_name.strip(),
         "officer_phone": payload.officer_phone.strip(),
         "officer_photo_url": None,
-        "instructions": (payload.instructions or "").strip() or "Please bring your original physical Aadhaar card, physical Labour Certificate, and government photo ID.",
+        "instructions": (payload.instructions or "").strip() or "Please bring your original physical Aadhaar card and a government photo ID.",
         "admin_notes": payload.admin_notes.strip() if payload.admin_notes else None,
         "status": Stage2Status.SCHEDULED,
         "outcome": None,
@@ -977,7 +966,7 @@ async def schedule_in_person_verification(
         db,
         worker_id,
         title="In-Person Verification Scheduled",
-        message=f"Your in-person verification has been scheduled for {payload.appointment_date} from {payload.start_time} to {payload.end_time} at {payload.location_name}."
+        message=f"Your in-person verification has been scheduled for {payload.appointment_date} from {time_12h(norm_start)} to {time_12h(norm_end)} at {payload.location_name}."
     )
 
     await log_audit(
@@ -1195,7 +1184,7 @@ async def reschedule_in_person_verification(
         db,
         worker_id,
         title="Verification Appointment Rescheduled",
-        message=f"Your in-person verification has been rescheduled to {payload.appointment_date} ({payload.start_time} - {payload.end_time}). Reason: {payload.reschedule_reason.strip()}"
+        message=f"Your in-person verification has been rescheduled to {payload.appointment_date} ({time_12h(norm_start)} - {time_12h(norm_end)}). Reason: {payload.reschedule_reason.strip()}"
     )
 
     await log_audit(

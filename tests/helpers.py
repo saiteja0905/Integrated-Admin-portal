@@ -33,6 +33,10 @@ def create_open_job(client, headers, **overrides):
         "location": {"lat": 28.6, "lng": 77.2, "address": "New Delhi"},
         "budget_amount": 1500,
     }
+    if overrides.get("type") == "contractual":
+        # Contractual jobs have no fixed price; the customer sets materials and bidding hours
+        payload.pop("budget_amount")
+        payload.update({"material_responsibility": "customer", "bidding_duration_hours": 24})
     payload.update(overrides)
     response = client.post("/api/jobs", json=payload, headers=headers)
     assert response.status_code == 200, response.text

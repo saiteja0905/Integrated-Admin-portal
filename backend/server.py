@@ -17,11 +17,24 @@ from fastapi.responses import FileResponse, JSONResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import DuplicateKeyError
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, EmailStr, field_validator, ConfigDict
+from pydantic import BaseModel, Field, EmailStr, field_validator, model_validator, ConfigDict
 from typing import List, Optional, Dict, Any, Literal
 from admin_models import Dispute, DisputeStatus
+from geo_location import (
+    JobLocation,
+    JobLocationInput,
+    LocationError,
+    GeoapifyError,
+    confirmed_coordinates,
+    exact_location,
+    normalize_submitted_location,
+    public_location,
+    reverse_geocode_for_user,
+    server_key as geoapify_server_key,
+)
 
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 import os
@@ -239,8 +252,14 @@ async def seed_demo_data():
                         "address": "Connaught Place, New Delhi, India",
                     },
                     "preferred_time_window": {"start": "08:00", "end": "18:00"},
-                    "budget_amount": 50000.0,
-                    "is_budget_negotiable": True,
+                    # Contractual jobs have no fixed price: workers send quotations
+                    "budget_amount": 0.0,
+                    "is_budget_negotiable": False,
+                    "material_responsibility": "worker",
+                    "bidding_duration_hours": 48,
+                    "bidding_started_at": datetime.now(timezone.utc),
+                    "bidding_ends_at": datetime.now(timezone.utc) + timedelta(hours=48),
+                    "bidding_round": 1,
                     "status": "open",
                     "created_at": datetime.now(timezone.utc),
                     "applications_count": 0,
@@ -251,52 +270,6 @@ async def seed_demo_data():
             for job in demo_jobs:
                 await db.jobs.insert_one(job)
                 logger.info(f"✅ Created job: {job['title']} ({job['type']})")
-
-            # Seed Scope Agreement
-            demo_agreement = {
-                "id": str(uuid.uuid4()),
-                "job_id": demo_jobs[0]["id"],
-                "customer_id": demo_users[0]["id"],
-                "worker_id": demo_users[1]["id"],
-                "job_title": "Bathroom Plumbing Repair",
-                "work_included": ["Bathroom pipe leakage repair", "Replace damaged washer", "Pressure check"],
-                "work_not_included": ["Tile replacement", "Main line overhaul"],
-                "agreed_price": 2500.0,
-                "materials_responsibility": "Customer supplied",
-                "start_date": datetime.now().strftime("%Y-%m-%d"),
-                "start_time": "10:00 AM",
-                "expected_duration": "3 Hours",
-                "warranty": "30 Days Service Warranty",
-                "status": "active",
-                "customer_agreed_at": datetime.now(timezone.utc),
-                "worker_agreed_at": datetime.now(timezone.utc),
-                "history": [
-                    {
-                        "id": str(uuid.uuid4()),
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "actor_id": demo_users[0]["id"],
-                        "actor_role": "customer",
-                        "action": "created",
-                        "summary": "Scope agreement generated and activated for ₹2500"
-                    }
-                ],
-                "created_at": datetime.now(timezone.utc)
-            }
-            await db.scope_agreements.insert_one(demo_agreement)
-
-            # Seed Family Address & Booking
-            demo_family_address = {
-                "id": str(uuid.uuid4()),
-                "customer_id": demo_users[0]["id"],
-                "parent_name": "Ramesh Kumar (Father)",
-                "parent_phone": "9876500001",
-                "address": "House No 42, Jubilee Hills, Road No 10",
-                "city": "Hyderabad",
-                "preferred_language": "Telugu",
-                "landmark": "Near Apollo Hospital",
-                "created_at": datetime.now(timezone.utc)
-            }
-            await db.family_addresses.insert_one(demo_family_address)
 
             # Seed Ask a Pro Question & Answer
             q_id = str(uuid.uuid4())
@@ -381,10 +354,16 @@ async def ensure_indexes():
     index_specs = [
         ("users", "phone", {"unique": True}),
         ("users", "id", {"unique": True}),
+        # One strike per admin action (the strike request carries a one-time id)
+        ("user_strikes", "request_id", {"unique": True, "sparse": True}),
         ("jobs", "id", {"unique": True}),
         ("jobs", "customer_id", {}),
         ("assignments", "job_id", {"unique": True}),
         ("notifications", "user_id", {}),
+        # Announcements: recipients are the announcement notifications themselves
+        ("notifications", "data.announcement_id", {}),
+        ("announcements", "id", {"unique": True}),
+        ("announcements", [("status", 1), ("published_at", -1)], {}),
         # Used to pick notification candidates when a job is published
         ("worker_profiles", "skills", {}),
         ("worker_profiles", "preferred_locations.lat", {}),
@@ -393,6 +372,18 @@ async def ensure_indexes():
         ("verification_appointments", "id", {"unique": True}),
         ("verification_appointments", "verification_id", {}),
         ("verification_appointments", "worker_id", {}),
+        # One AI Help Center usage counter per user per day (enforces the daily limit)
+        ("ai_usage", [("user_id", 1), ("date", 1)], {"unique": True}),
+        ("help_conversations", "id", {"unique": True}),
+        ("help_conversations", "user_id", {}),
+        ("support_tickets", "id", {"unique": True}),
+        ("support_tickets", "ticket_number", {"unique": True}),
+        ("support_tickets", "user_id", {}),
+        # One sealed bid per worker per contractual job
+        ("bids", [("job_id", 1), ("worker_id", 1)], {"unique": True}),
+        ("bids", "worker_id", {}),
+        ("jobs", [("type", 1), ("status", 1), ("bidding_ends_at", 1)], {}),
+        ("jobs", [("type", 1), ("status", 1), ("selection_expires_at", 1)], {}),
     ]
     for collection, key, options in index_specs:
         try:
@@ -451,12 +442,20 @@ async def startup_event():
     """Run on application startup"""
     logger.info("🚀 Starting Shidhaan API...")
     await ensure_db_initialized()
+    # Closes contractual bidding and expires acceptance invitations on time,
+    # even when nobody has the job open
+    start_contract_sweeper()
+    # Publishes scheduled announcements on time
+    start_announcement_scheduler()
 
 
 @app.middleware("http")
 async def db_init_middleware(request: Request, call_next):
     # Ensure database collections and demo/admin accounts exist on any serverless container
     await ensure_db_initialized()
+    # Where no background task runs (serverless), process due bidding deadlines here (throttled)
+    await maybe_sweep_contract_jobs()
+    await maybe_process_due_announcements()
     return await call_next(request)
 
 
@@ -519,7 +518,9 @@ class JobCategory(str):
 
 class JobStatus(str):
     DRAFT = "draft"
-    OPEN = "open"
+    OPEN = "open"  # contractual: bidding is active
+    BIDDING_CLOSED = "bidding_closed"  # contractual: deadline passed, customer selects a bid
+    NO_BIDS = "no_bids"  # contractual: deadline passed without any bid
     ASSIGNED = "assigned"
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
@@ -695,6 +696,7 @@ class User(UserBase):
     status: str = "active"
     is_verified: bool = False
     verification_status: Optional[str] = "NOT_SUBMITTED"
+    profile_photo_url: Optional[str] = None
 
     @field_validator("role", mode="before")
     @classmethod
@@ -750,13 +752,55 @@ class WorkerProfile(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     user_id: str
     skills: List[str] = []
-    experience_years: int = 0
+    experience_years: Optional[int] = 0  # None = not entered yet (new worker in profile setup)
     certifications: List[str] = []
     preferred_locations: List[Location] = []
     completed_jobs: int = 0
     cancelled_jobs: int = 0
     trust_score: float = 50.0  # AI readiness placeholder
     service_radius_km: int = 10  # New field for location-based search
+
+    # Worker Profile Setup. None = account created before the setup existed (treated as complete).
+    profile_setup_completed: Optional[bool] = None
+    profile_setup_step: Optional[int] = None
+    profile_completed_at: Optional[datetime] = None
+    # Section 1: personal & professional
+    profile_photo_url: Optional[str] = None
+    worker_type: Optional[str] = None  # freelancer | shop_based
+    worker_designation: Optional[str] = None  # shop_owner | employee (shop_based only)
+    about_me: Optional[str] = None
+    languages_known: List[str] = []
+    # Section 2: skills & experience (skills above = primary + additional, used for job matching)
+    primary_skill: Optional[str] = None
+    additional_skills: List[str] = []
+    skill_level: Optional[str] = None  # beginner | intermediate | expert
+    # Section 3: location & service
+    city: Optional[str] = None
+    state: Optional[str] = None
+    pin_code: Optional[str] = None
+    service_mode: Optional[str] = None  # customer_location | my_shop | both
+    preferred_service_areas: List[str] = []
+    service_landmark: Optional[str] = None
+    # Section 4: shop / business (shop_based only)
+    shop_name: Optional[str] = None
+    shop_work_types: List[str] = []
+    shop_work_type_other: Optional[str] = None
+    shop_address: Optional[str] = None
+    shop_landmark: Optional[str] = None
+    shop_city: Optional[str] = None
+    shop_state: Optional[str] = None
+    shop_pin_code: Optional[str] = None
+    shop_services: List[str] = []
+    shop_opening_time: Optional[str] = None
+    shop_closing_time: Optional[str] = None
+    shop_description: Optional[str] = None
+    shop_photos: List[str] = []
+    # Section 5: working information (optional)
+    working_days: List[str] = []
+    working_hours_start: Optional[str] = None
+    working_hours_end: Optional[str] = None
+    starting_price: Optional[float] = None
+    service_description: Optional[str] = None
 
 
 class WorkerProfileCreate(BaseModel):
@@ -773,21 +817,30 @@ class TimeWindow(BaseModel):
     end: str  # e.g., "17:00"
 
 
+WORKSPACE_VIDEO_EXTS = (".mp4", ".mov", ".m4v")
+
+
 class JobBase(BaseModel):
     title: str
     description: str
     category: str
+    # Legacy jobs carry workspace photos; new jobs use the optional workspace_video.
     photos: List[str] = []
-    location: Location
+    workspace_video: Optional[str] = None
+    # Work location. Exact details are returned only to the owner, admins and (through
+    # /api/jobs/{id}/location) the currently assigned worker; everyone else gets the
+    # approximate area. See geo_location.py.
+    location: JobLocation
     preferred_time_window: Optional[TimeWindow] = None
     budget_amount: float
     is_budget_negotiable: bool = False
-    parent_name: Optional[str] = None
-    parent_phone: Optional[str] = None
-    parent_otp: Optional[str] = "4829"
-    parent_otp_verified: bool = False
-    preferred_language: Optional[str] = "English"
-    arrival_status: str = "assigned"
+    # Contractual jobs only: who supplies the materials ("customer" | "worker") and how
+    # many hours the job stays open for bids. Contractual jobs have no customer-set price.
+    material_responsibility: Optional[str] = None
+    bidding_duration_hours: Optional[int] = None
+
+
+MAX_BIDDING_DURATION_HOURS = 720  # 30 days
 
 
 class JobCreate(JobBase):
@@ -795,9 +848,32 @@ class JobCreate(JobBase):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1, max_length=5000)
     category: Literal["skilled", "daily_wage"]
-    budget_amount: float = Field(gt=0, le=10_000_000)
+    # Required for daily jobs; contractual jobs are priced by the workers' quotations.
+    budget_amount: Optional[float] = Field(default=None, gt=0, le=10_000_000)
     photos: List[str] = Field(default_factory=list, max_length=10)
     type: Literal["daily", "contractual"]
+    location: JobLocationInput
+    material_responsibility: Optional[Literal["customer", "worker"]] = None
+    bidding_duration_hours: Optional[int] = Field(
+        default=None, ge=1, le=MAX_BIDDING_DURATION_HOURS
+    )
+
+    @model_validator(mode="after")
+    def check_pricing_for_job_type(self):
+        if self.type == JobType.DAILY:
+            if self.budget_amount is None:
+                raise ValueError("Budget amount is required for daily jobs")
+            self.material_responsibility = None
+            self.bidding_duration_hours = None
+        else:
+            if self.material_responsibility is None:
+                raise ValueError("Choose who will provide the materials")
+            if self.bidding_duration_hours is None:
+                raise ValueError("Enter how many hours the job stays open for bids")
+            # Workers quote the price; bidding is always on for contractual jobs.
+            self.budget_amount = 0.0
+            self.is_budget_negotiable = False
+        return self
 
     @field_validator("photos")
     @classmethod
@@ -805,6 +881,15 @@ class JobCreate(JobBase):
         for url in value:
             if not isinstance(url, str) or not url.startswith("/uploads/"):
                 raise ValueError("Photos must be uploaded through /api/upload")
+        return value
+
+    @field_validator("workspace_video")
+    @classmethod
+    def workspace_video_is_upload(cls, value):
+        if value is None:
+            return value
+        if not value.startswith("/uploads/") or not value.lower().endswith(WORKSPACE_VIDEO_EXTS):
+            raise ValueError("Workspace video must be uploaded through /api/upload/video")
         return value
 
 
@@ -816,6 +901,17 @@ class Job(JobBase):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     applications_count: int = 0
     bids_count: int = 0
+    # Contractual bidding window, set by the server when the job is published
+    bidding_started_at: Optional[datetime] = None
+    bidding_ends_at: Optional[datetime] = None
+
+    @field_validator("bidding_started_at", "bidding_ends_at")
+    @classmethod
+    def bidding_times_are_utc(cls, value):
+        # MongoDB returns naive UTC datetimes; mark them UTC so clients read the right time
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
 
 
 # Application Models (for Daily jobs)
@@ -845,33 +941,7 @@ class ApplicationWithWorker(Application):
     worker_info: Optional[WorkerInfo] = None
 
 
-# Bid Models (for Contractual jobs)
-class BidBase(BaseModel):
-    bid_amount: float
-    visiting_charge: float = 0.0
-    message: str = ""
-
-
-class BidInput(BaseModel):
-    bid_amount: float = Field(gt=0, le=10_000_000)
-    visiting_charge: float = Field(default=0.0, ge=0, le=1_000_000)
-    message: str = Field(default="", max_length=2000)
-
-
-class BidCreate(BidBase):
-    job_id: str
-
-
-class Bid(BidBase):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    job_id: str
-    worker_id: str
-    status: str = ApplicationStatus.PENDING
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-
-class BidWithWorker(Bid):
-    worker_info: Optional[WorkerInfo] = None
+# Bid models for contractual jobs live in contract_bidding_routes.py
 
 
 # Assignment Models
@@ -1006,6 +1076,18 @@ def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> fl
     return distance
 
 
+def job_for_viewer(job: "Job", viewer: "User") -> "Job":
+    """The job as `viewer` may see it: the owner and admins get the exact location;
+    everyone else (workers included, even the assigned one) gets only the approximate
+    area. The assigned worker's exact location comes from /api/jobs/{id}/location."""
+    raw = job.location.model_dump() if job.location else {}
+    if viewer.role == UserRole.ADMIN or viewer.id == job.customer_id:
+        view = exact_location(raw)
+    else:
+        view = public_location(raw)
+    return job.model_copy(update={"location": JobLocation(**view)})
+
+
 def mask_phone_number(phone: str) -> str:
     """Mask phone number for privacy"""
     if len(phone) >= 4:
@@ -1057,6 +1139,42 @@ def mask_phone_numbers(text: str) -> str:
 
     masked = PHONE_CANDIDATE_RE.sub(_mask_digits, text)
     return SPELLED_DIGITS_RE.sub(_mask_spelled, masked)
+
+
+INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+
+def as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """MongoDB returns naive UTC datetimes; make them timezone-aware (UTC)."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def format_ist(value: datetime) -> str:
+    """A deadline as people in India read it, e.g. '19 Nov 2026, 10:00 AM IST'."""
+    local = as_utc(value).astimezone(INDIA_TIMEZONE)
+    return f"{local.day} {local:%b %Y}, {local.hour % 12 or 12}:{local:%M %p} IST"
+
+
+def format_inr(amount: float) -> str:
+    """Rupees with Indian digit grouping, e.g. 125000 -> '₹1,25,000', 99.5 -> '₹99.50'."""
+    amount = round(float(amount), 2)
+    whole = int(amount)
+    paise = round((amount - whole) * 100)
+    digits = str(whole)
+    if len(digits) > 3:
+        head, tail = digits[:-3], digits[-3:]
+        groups = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        digits = ",".join(groups + [tail])
+    return f"₹{digits}" + (f".{paise:02d}" if paise else "")
 
 
 def strip_mongo_id(doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1245,6 +1363,21 @@ def require_role(required_role: str):
     return role_checker
 
 
+async def require_worker_with_profile(
+    current_user: User = Depends(require_role(UserRole.WORKER)),
+) -> User:
+    """Workers must finish the Worker Profile Setup before using the worker dashboard features."""
+    profile = await db.worker_profiles.find_one(
+        {"user_id": current_user.id}, {"_id": 0, "profile_setup_completed": 1}
+    )
+    if (profile or {}).get("profile_setup_completed") is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please complete your worker profile first.",
+        )
+    return current_user
+
+
 def issue_token(user: User) -> Token:
     user_email = user.email.strip().lower() if user.email else None
     if is_authorized_admin_email(user_email) or user.phone == "9876543212":
@@ -1309,9 +1442,9 @@ async def register(user_data: UserCreate):
             status_code=400, detail="User with this phone number already exists"
         )
 
-    # Create worker profile if role is worker
+    # Create worker profile if role is worker; new workers complete the profile setup next
     if user.role == UserRole.WORKER:
-        worker_profile = WorkerProfile(user_id=user.id)
+        worker_profile = WorkerProfile(user_id=user.id, profile_setup_completed=False, experience_years=None)
         await db.worker_profiles.insert_one(worker_profile.model_dump())
 
     return issue_token(user)
@@ -1442,6 +1575,14 @@ async def login(credentials: UserLogin):
     return issue_token(User(**user_doc))
 
 
+def google_photo_url(url: Optional[str]) -> Optional[str]:
+    """The Google account picture, if it is a plain https URL."""
+    url = (url or "").strip()
+    if url.startswith("https://") and len(url) <= 1000 and not any(c.isspace() for c in url):
+        return url
+    return None
+
+
 @api_router.post("/auth/google", response_model=Token)
 async def google_auth(data: GoogleAuthRequest):
     await ensure_db_initialized()
@@ -1473,6 +1614,21 @@ async def google_auth(data: GoogleAuthRequest):
             elif not is_admin and user_doc.get("role") == UserRole.ADMIN and user_doc.get("phone") != "9876543212":
                 await db.users.update_one({"id": user_doc["id"]}, {"$set": {"role": UserRole.CUSTOMER}})
                 user_doc["role"] = UserRole.CUSTOMER
+
+            # Saved profile details (name, picture, mobile number) are never replaced by Google's.
+            # The Google picture is only used while the customer has none and never changed it.
+            google_photo = google_photo_url(data.photo_url)
+            if (
+                google_photo
+                and user_doc.get("role") == UserRole.CUSTOMER
+                and not user_doc.get("profile_photo_url")
+                and not user_doc.get("profile_photo_customized")
+            ):
+                await db.users.update_one(
+                    {"id": user_doc["id"], "profile_photo_url": None, "profile_photo_customized": {"$ne": True}},
+                    {"$set": {"profile_photo_url": google_photo}},
+                )
+                user_doc["profile_photo_url"] = google_photo
 
             user_doc.pop("_id", None)
             if not user_doc.get("name"):
@@ -1507,12 +1663,17 @@ async def google_auth(data: GoogleAuthRequest):
             "role": effective_role,
             "languages": ["en"],
             "created_at": datetime.now(timezone.utc),
+            # Customers start with their Google account picture
+            "profile_photo_url": google_photo_url(data.photo_url) if effective_role == UserRole.CUSTOMER else None,
         }
 
         user = User(**user_dict)
         doc = user.model_dump()
         doc["password_hash"] = get_password_hash("password123")
         doc["status"] = "active"
+        doc["auth_provider"] = "google"
+        # Google gives no mobile number: the generated one is replaced when the customer adds theirs
+        doc["phone_is_placeholder"] = True
         if data.uid:
             doc["google_uid"] = data.uid
 
@@ -1525,7 +1686,7 @@ async def google_auth(data: GoogleAuthRequest):
                 return issue_token(User(**user_doc))
 
         if user.role == UserRole.WORKER:
-            worker_profile = WorkerProfile(user_id=user.id)
+            worker_profile = WorkerProfile(user_id=user.id, profile_setup_completed=False, experience_years=None)
             await db.worker_profiles.insert_one(worker_profile.model_dump())
 
         return issue_token(user)
@@ -1538,9 +1699,20 @@ async def google_auth(data: GoogleAuthRequest):
 
 
 
-@api_router.get("/auth/me", response_model=User)
+class CurrentUser(User):
+    # Workers only: False until the Worker Profile Setup is finished
+    worker_profile_setup_completed: Optional[bool] = None
+
+
+@api_router.get("/auth/me", response_model=CurrentUser)
 async def get_current_user_info(current_user: User = Depends(get_current_user)):
-    return current_user
+    setup_completed = None
+    if current_user.role == UserRole.WORKER:
+        profile = await db.worker_profiles.find_one(
+            {"user_id": current_user.id}, {"_id": 0, "profile_setup_completed": 1}
+        )
+        setup_completed = (profile or {}).get("profile_setup_completed") is not False
+    return CurrentUser(**current_user.model_dump(), worker_profile_setup_completed=setup_completed)
 
 
 # =============================================================================
@@ -1654,6 +1826,210 @@ async def upload_file(
     return {"url": f"/uploads/{safe_filename}", "filename": safe_filename}
 
 
+MAX_VIDEO_BYTES = 20 * 1024 * 1024
+MAX_VIDEO_SECONDS = 60
+# Phone recordings stopped at 1:00 often store a duration of 60.0x seconds.
+VIDEO_DURATION_TOLERANCE_SECONDS = 0.5
+MP4_FIRST_BOX_TYPES = {b"ftyp", b"wide", b"free", b"skip", b"moov", b"mdat", b"pnot"}
+MP4_CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"mvex"}
+VIDEO_FILENAME_RE = re.compile(r"^[0-9a-f-]{36}\.(mp4|mov|m4v)$")
+
+
+class InvalidVideoError(ValueError):
+    pass
+
+
+def _iter_mp4_boxes(data: bytes, start: int = 0, end: Optional[int] = None):
+    """Yield (type, payload_start, payload_end) for each box in data[start:end]."""
+    end = len(data) if end is None else end
+    pos = start
+    while pos + 8 <= end:
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        box_type = data[pos + 4 : pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                raise InvalidVideoError("truncated box header")
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            raise InvalidVideoError("box size out of range")
+        yield box_type, pos + header, pos + size
+        pos += size
+
+
+def _find_moov(path: Path) -> bytes:
+    """Walk top-level boxes on disk (skipping media data) and return the moov payload."""
+    file_size = path.stat().st_size
+    with open(path, "rb") as f:
+        pos = 0
+        first = True
+        while pos + 8 <= file_size:
+            f.seek(pos)
+            header = f.read(16)
+            size = int.from_bytes(header[0:4], "big")
+            box_type = header[4:8]
+            if first and box_type not in MP4_FIRST_BOX_TYPES:
+                raise InvalidVideoError("not an MP4/MOV container")
+            first = False
+            header_len = 8
+            if size == 1:
+                size = int.from_bytes(header[8:16], "big")
+                header_len = 16
+            elif size == 0:
+                size = file_size - pos
+            if size < header_len or pos + size > file_size:
+                raise InvalidVideoError("box size out of range")
+            if box_type == b"moov":
+                f.seek(pos + header_len)
+                return f.read(size - header_len)
+            pos += size
+    raise InvalidVideoError("missing moov box")
+
+
+def inspect_mp4_video(path: Path) -> Dict[str, Any]:
+    """Read duration and track types from an MP4/MOV file's moov box."""
+    moov = _find_moov(path)
+    duration_seconds = None
+    fragment_duration = None
+    timescale = None
+    handlers = set()
+
+    def walk(start: int, end: int, parent: bytes):
+        nonlocal duration_seconds, fragment_duration, timescale
+        for box_type, p_start, p_end in _iter_mp4_boxes(moov, start, end):
+            payload = moov[p_start:p_end]
+            if box_type == b"mvhd" and parent == b"moov":
+                version = payload[0] if payload else None
+                if version == 0 and len(payload) >= 20:
+                    timescale = int.from_bytes(payload[12:16], "big")
+                    duration = int.from_bytes(payload[16:20], "big")
+                elif version == 1 and len(payload) >= 32:
+                    timescale = int.from_bytes(payload[20:24], "big")
+                    duration = int.from_bytes(payload[24:32], "big")
+                else:
+                    raise InvalidVideoError("malformed mvhd")
+                if timescale:
+                    duration_seconds = duration / timescale
+            elif box_type == b"mehd" and len(payload) >= 8:
+                width = 8 if payload[0] == 1 else 4
+                fragment_duration = int.from_bytes(payload[4 : 4 + width], "big")
+            elif box_type == b"hdlr" and parent == b"mdia" and len(payload) >= 12:
+                handlers.add(payload[8:12])
+            elif box_type in MP4_CONTAINER_BOXES:
+                walk(p_start, p_end, box_type)
+
+    walk(0, len(moov), b"moov")
+
+    # Fragmented MP4 stores 0 in mvhd and the real length in mvex/mehd
+    if not duration_seconds and fragment_duration and timescale:
+        duration_seconds = fragment_duration / timescale
+    if not duration_seconds:
+        raise InvalidVideoError("could not determine duration")
+    return {
+        "duration_seconds": duration_seconds,
+        "has_video": b"vide" in handlers,
+        "has_audio": b"soun" in handlers,
+    }
+
+
+@api_router.post("/upload/video")
+async def upload_workspace_video(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_role(UserRole.CUSTOMER)),
+):
+    """Upload a workspace video (MP4/MOV, max 20 MB, max 60 s) for a job post."""
+    file_ext = os.path.splitext(file.filename or "")[1].lower()
+    if file_ext not in WORKSPACE_VIDEO_EXTS:
+        raise HTTPException(
+            status_code=400, detail="Unsupported video format. Please upload an MP4 video."
+        )
+
+    safe_filename = f"{uuid.uuid4()}{file_ext}"
+    file_path = UPLOAD_DIR / safe_filename
+
+    error_detail = None
+    size = 0
+    with open(file_path, "wb") as f:
+        while True:
+            chunk = await file.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_VIDEO_BYTES:
+                error_detail = "Video is larger than 20 MB. Please upload a smaller video."
+                break
+            f.write(chunk)
+
+    if error_detail is None and size == 0:
+        error_detail = "Uploaded video is empty."
+
+    info = None
+    if error_detail is None:
+        try:
+            info = inspect_mp4_video(file_path)
+        except (InvalidVideoError, OSError) as exc:
+            logger.info("Rejected workspace video upload: %s", exc)
+            error_detail = "This file is not a valid video or may be corrupted. Please upload an MP4 video."
+
+    if info is not None:
+        if not info["has_video"]:
+            error_detail = "This file has no video track. Please upload an MP4 video."
+        elif info["duration_seconds"] > MAX_VIDEO_SECONDS + VIDEO_DURATION_TOLERANCE_SECONDS:
+            error_detail = (
+                f"Video is {info['duration_seconds']:.0f} seconds long. "
+                f"Maximum allowed length is {MAX_VIDEO_SECONDS} seconds."
+            )
+
+    if error_detail:
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=error_detail)
+
+    url = f"/uploads/{safe_filename}"
+    await db.media_uploads.insert_one(
+        {
+            "id": str(uuid.uuid4()),
+            "url": url,
+            "filename": safe_filename,
+            "owner_id": current_user.id,
+            "kind": "workspace_video",
+            "size_bytes": size,
+            "duration_seconds": info["duration_seconds"],
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+    return {
+        "url": url,
+        "filename": safe_filename,
+        "size_bytes": size,
+        "duration_seconds": round(info["duration_seconds"], 2),
+    }
+
+
+@api_router.delete("/upload/video/{filename}")
+async def delete_workspace_video(
+    filename: str, current_user: User = Depends(require_role(UserRole.CUSTOMER))
+):
+    """Delete an uploaded workspace video that the caller owns and no job uses."""
+    if not VIDEO_FILENAME_RE.match(filename):
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    record = await db.media_uploads.find_one(
+        {"filename": filename, "owner_id": current_user.id, "kind": "workspace_video"}
+    )
+    if not record:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    if await db.jobs.find_one({"workspace_video": record["url"]}, {"_id": 1}):
+        raise HTTPException(status_code=409, detail="Video is attached to a job and was kept")
+
+    (UPLOAD_DIR / filename).unlink(missing_ok=True)
+    await db.media_uploads.delete_one({"id": record["id"]})
+    return {"message": "Video deleted"}
+
+
 # =============================================================================
 # JOB ROUTES WITH ADVANCED SEARCH
 # =============================================================================
@@ -1663,8 +2039,36 @@ async def upload_file(
 async def create_job(
     job_data: JobCreate, current_user: User = Depends(require_role(UserRole.CUSTOMER))
 ):
+    if job_data.workspace_video and not await db.media_uploads.find_one(
+        {
+            "url": job_data.workspace_video,
+            "owner_id": current_user.id,
+            "kind": "workspace_video",
+        },
+        {"_id": 1},
+    ):
+        raise HTTPException(
+            status_code=400, detail="Workspace video not found. Please upload it again."
+        )
+
+    try:
+        location_doc = normalize_submitted_location(job_data.location)
+    except LocationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if location_doc["location_status"] == "confirmed" and geoapify_server_key():
+        # Fill the address parts (used for the workers' approximate area) from the
+        # server's own lookup of the validated coordinates, when the service is up.
+        try:
+            place = await reverse_geocode_for_user(current_user.id, location_doc["lat"], location_doc["lng"])
+            for field in ("locality", "city", "district", "state", "postcode", "country"):
+                if place.get(field):
+                    location_doc[field] = place[field]
+        except GeoapifyError:
+            pass  # keep the parts from the customer's confirmed selection
+
     job_dict = job_data.model_dump()
     job_dict["customer_id"] = current_user.id
+    job_dict["location"] = location_doc
     job = Job(**job_dict)
 
     await db.jobs.insert_one(job.model_dump())
@@ -1684,6 +2088,9 @@ async def notify_nearby_workers(job: Job):
     """Notify workers within service radius about new job"""
     if not job.location:
         return
+    # Only a location confirmed on the map is used for distance matching; older jobs
+    # carry placeholder coordinates, so they are matched on skills only.
+    job_coords = confirmed_coordinates(job.location.model_dump())
 
     # Find workers within radius who have matching skills
     job_skills = []
@@ -1703,28 +2110,23 @@ async def notify_nearby_workers(job: Job):
     # Let the database pick the candidates instead of scanning every worker profile:
     # a matching skill, or a preferred location inside the widest box any service
     # radius could reach. The exact distance is still checked below.
-    lat_delta = MAX_SERVICE_RADIUS_KM / KM_PER_DEGREE_LAT
-    lng_delta = MAX_SERVICE_RADIUS_KM / (
-        KM_PER_DEGREE_LAT * max(math.cos(math.radians(job.location.lat)), 0.01)
-    )
-    candidate_filter: Dict[str, Any] = {
-        "$or": [
+    candidate_filter: Dict[str, Any] = {"$or": []}
+    if job_coords:
+        job_lat, job_lng = job_coords
+        lat_delta = MAX_SERVICE_RADIUS_KM / KM_PER_DEGREE_LAT
+        lng_delta = MAX_SERVICE_RADIUS_KM / (
+            KM_PER_DEGREE_LAT * max(math.cos(math.radians(job_lat)), 0.01)
+        )
+        candidate_filter["$or"].append(
             {
                 "preferred_locations": {
                     "$elemMatch": {
-                        "lat": {
-                            "$gte": job.location.lat - lat_delta,
-                            "$lte": job.location.lat + lat_delta,
-                        },
-                        "lng": {
-                            "$gte": job.location.lng - lng_delta,
-                            "$lte": job.location.lng + lng_delta,
-                        },
+                        "lat": {"$gte": job_lat - lat_delta, "$lte": job_lat + lat_delta},
+                        "lng": {"$gte": job_lng - lng_delta, "$lte": job_lng + lng_delta},
                     }
                 }
             }
-        ]
-    }
+        )
     if job_skills:
         # Skills are stored with their original casing ("Plumbing"), so match them
         # case-insensitively, exactly as the Python check below does.
@@ -1738,6 +2140,9 @@ async def notify_nearby_workers(job: Job):
                 }
             }
         )
+
+    if not candidate_filter["$or"]:
+        return
 
     # Only load the fields needed for matching
     workers = (
@@ -1763,21 +2168,28 @@ async def notify_nearby_workers(job: Job):
 
         # Check distance for workers with preferred locations
         within_radius = False
-        for location in worker_profile.get("preferred_locations", []):
+        for location in worker_profile.get("preferred_locations", []) if job_coords else []:
             distance = calculate_distance(
-                job.location.lat, job.location.lng, location["lat"], location["lng"]
+                job_coords[0], job_coords[1], location["lat"], location["lng"]
             )
             if distance <= worker_profile.get("service_radius_km", 10):
                 within_radius = True
                 break
 
         if has_matching_skills or within_radius:
+            if job.type == JobType.CONTRACTUAL and job.bidding_ends_at:
+                message = (
+                    f"A new contractual job '{job.title}' is open for bids in your area "
+                    f"until {format_ist(job.bidding_ends_at)}"
+                )
+            else:
+                message = f"A new {job.type} job '{job.title}' is available in your area"
             notifications.append(
                 Notification(
                     user_id=worker_profile["user_id"],
                     type=NotificationType.NEW_JOB,
                     title="New Job Available",
-                    message=f"A new {job.type} job '{job.title}' is available in your area",
+                    message=message,
                     data={"job_id": job.id, "job_type": job.type},
                 ).model_dump()
             )
@@ -1790,6 +2202,8 @@ async def notify_nearby_workers(job: Job):
 async def search_jobs(
     filters: JobSearchFilters, current_user: User = Depends(get_current_user)
 ):
+    await sweep_due_contract_jobs()  # close contractual bidding that is past its deadline
+
     # Build MongoDB query
     query = {"status": JobStatus.OPEN}
 
@@ -1819,20 +2233,25 @@ async def search_jobs(
     jobs = await db.jobs.find(query).to_list(length=1000)
     job_list = [Job(**job) for job in jobs]
 
-    # Apply location-based filtering
+    # Location filtering uses confirmed job sites only (never placeholder coordinates),
+    # rounded to ~1 km so repeated radius searches cannot pinpoint the exact spot.
+    def search_distance(job: Job) -> Optional[float]:
+        coords = confirmed_coordinates(job.location.model_dump()) if job.location else None
+        if not coords or not filters.location:
+            return None
+        return calculate_distance(
+            filters.location.lat,
+            filters.location.lng,
+            round(coords[0], 2),
+            round(coords[1], 2),
+        )
+
     if filters.location and filters.radius_km:
-        filtered_jobs = []
-        for job in job_list:
-            if job.location:
-                distance = calculate_distance(
-                    filters.location.lat,
-                    filters.location.lng,
-                    job.location.lat,
-                    job.location.lng,
-                )
-                if distance <= filters.radius_km:
-                    filtered_jobs.append(job)
-        job_list = filtered_jobs
+        job_list = [
+            job
+            for job in job_list
+            if (d := search_distance(job)) is not None and d <= filters.radius_km
+        ]
 
     # Apply skills-based filtering for workers
     if current_user.role == UserRole.WORKER and filters.skills:
@@ -1857,18 +2276,16 @@ async def search_jobs(
     elif filters.sort_by == "budget_low":
         job_list.sort(key=lambda x: x.budget_amount)
     elif filters.sort_by == "distance" and filters.location:
-        job_list.sort(
-            key=lambda x: calculate_distance(
-                filters.location.lat,
-                filters.location.lng,
-                x.location.lat if x.location else 0,
-                x.location.lng if x.location else 0,
-            )
-        )
+        # Jobs without a confirmed location go last
+        def distance_key(job: Job) -> float:
+            distance = search_distance(job)
+            return float("inf") if distance is None else distance
+
+        job_list.sort(key=distance_key)
     else:  # recent
         job_list.sort(key=lambda x: x.created_at, reverse=True)
 
-    return job_list
+    return [job_for_viewer(job, current_user) for job in job_list]
 
 
 JOB_SORTS = {
@@ -1897,6 +2314,7 @@ async def get_jobs(
     - otherwise: the public marketplace, which only ever shows open jobs
       (admins may filter by any non-draft status).
     """
+    await sweep_due_contract_jobs()  # close contractual bidding that is past its deadline
     filter_dict: Dict[str, Any] = {}
 
     if mine:
@@ -1936,7 +2354,7 @@ async def get_jobs(
         .limit(limit)
         .to_list(length=None)
     )
-    return [Job(**job) for job in jobs]
+    return [job_for_viewer(Job(**job), current_user) for job in jobs]
 
 
 @api_router.get("/jobs/{job_id}", response_model=Job)
@@ -1950,7 +2368,8 @@ async def get_job(job_id: str, current_user: User = Depends(get_current_user)):
         and current_user.role != UserRole.ADMIN
     ):
         raise HTTPException(status_code=404, detail="Job not found")
-    return Job(**job_doc)
+    job_doc = await refresh_contract_job(job_doc)
+    return job_for_viewer(Job(**job_doc), current_user)
 
 
 @api_router.get("/jobs/{job_id}/participants")
@@ -2001,6 +2420,10 @@ async def publish_job(job_id: str, current_user: User = Depends(get_current_user
     if job_doc["customer_id"] != current_user.id:
         raise HTTPException(status_code=403, detail="Access denied")
 
+    if job_doc["type"] == JobType.CONTRACTUAL:
+        # Contractual jobs open for bids straight away; the server sets the deadline
+        return await publish_contract_job(job_doc)
+
     # Only drafts can be published; this must never reopen an assigned/completed job
     result = await db.jobs.update_one(
         {"id": job_id, "status": JobStatus.DRAFT},
@@ -2025,7 +2448,7 @@ async def publish_job(job_id: str, current_user: User = Depends(get_current_user
 async def apply_to_job(
     job_id: str,
     application_data: ApplicationBase,
-    current_user: User = Depends(require_role(UserRole.WORKER)),
+    current_user: User = Depends(require_worker_with_profile),
 ):
     # Check if job exists and is daily type
     job_doc = await db.jobs.find_one({"id": job_id})
@@ -2096,84 +2519,8 @@ async def get_job_applications(
 
 
 # =============================================================================
-# BID ROUTES (Contractual Jobs)
+# BID ROUTES (Contractual Jobs) live in contract_bidding_routes.py
 # =============================================================================
-
-
-@api_router.post("/jobs/{job_id}/bid", response_model=Bid)
-async def place_bid(
-    job_id: str,
-    bid_data: BidInput,
-    current_user: User = Depends(require_role(UserRole.WORKER)),
-):
-    # Check if job exists and is contractual type
-    job_doc = await db.jobs.find_one({"id": job_id})
-    if not job_doc:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    if job_doc["type"] != JobType.CONTRACTUAL:
-        raise HTTPException(status_code=400, detail="Can only bid on contractual jobs")
-
-    if job_doc["status"] != JobStatus.OPEN:
-        raise HTTPException(status_code=400, detail="Job is not accepting bids")
-
-    # Update existing bid or create new one
-    bid_dict = bid_data.model_dump()
-    bid_dict["job_id"] = job_id
-    bid_dict["worker_id"] = current_user.id
-
-    existing_bid = await db.bids.find_one(
-        {"job_id": job_id, "worker_id": current_user.id}
-    )
-
-    if existing_bid:
-        # Update existing bid
-        await db.bids.update_one(
-            {"job_id": job_id, "worker_id": current_user.id}, {"$set": bid_dict}
-        )
-        bid_dict["id"] = existing_bid["id"]
-        bid_dict["created_at"] = existing_bid["created_at"]
-        bid_dict["status"] = existing_bid.get("status", ApplicationStatus.PENDING)
-        return Bid(**bid_dict)
-
-    # Create new bid
-    bid = Bid(**bid_dict)
-    await db.bids.insert_one(bid.model_dump())
-
-    # Update job bids count
-    await db.jobs.update_one({"id": job_id}, {"$inc": {"bids_count": 1}})
-
-    # Notify customer
-    await create_notification(
-        job_doc["customer_id"],
-        NotificationType.BID_RECEIVED,
-        "New Bid Received",
-        f"A worker has placed a bid of ₹{bid_data.bid_amount} for your job '{job_doc['title']}'",
-        {"job_id": job_id, "bid_id": bid.id, "amount": bid_data.bid_amount},
-    )
-
-    return bid
-
-
-@api_router.get("/jobs/{job_id}/bids", response_model=List[BidWithWorker])
-async def get_job_bids(job_id: str, current_user: User = Depends(get_current_user)):
-    # Verify job ownership or admin access
-    job_doc = await db.jobs.find_one({"id": job_id})
-    if not job_doc:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    if (
-        job_doc["customer_id"] != current_user.id
-        and current_user.role != UserRole.ADMIN
-    ):
-        raise HTTPException(status_code=403, detail="Access denied")
-
-    bids = await db.bids.find({"job_id": job_id}).to_list(length=None)
-    workers = await get_worker_info_map([b["worker_id"] for b in bids])
-
-    return [
-        BidWithWorker(**bid, worker_info=workers.get(bid["worker_id"])) for bid in bids
-    ]
 
 
 # =============================================================================
@@ -2183,10 +2530,13 @@ async def get_job_bids(job_id: str, current_user: User = Depends(get_current_use
 
 async def build_worker_applications(worker_id: str) -> List[Dict[str, Any]]:
     """Every job a worker applied to or bid on, newest first."""
+    # Close due bidding windows / expire stale invitations so statuses are current
+    await sweep_due_contract_jobs()
     applications = await db.applications.find({"worker_id": worker_id}).to_list(
         length=None
     )
     bids = await db.bids.find({"worker_id": worker_id}).to_list(length=None)
+    bid_job_ids = {b["job_id"] for b in bids}
 
     job_ids = list({a["job_id"] for a in applications} | {b["job_id"] for b in bids})
     jobs = {}
@@ -2201,17 +2551,20 @@ async def build_worker_applications(worker_id: str) -> List[Dict[str, Any]]:
         if not job or job["id"] in seen_job_ids:
             continue
         seen_job_ids.add(job["id"])
-        applied_jobs.append(
-            {
-                "id": job["id"],
-                "title": job["title"],
-                "status": job["status"],
-                "application_status": entry["status"],
-                "type": job["type"],
-                "budget_amount": job["budget_amount"],
-                "applied_at": entry["created_at"],
-            }
-        )
+        item = {
+            "id": job["id"],
+            "title": job["title"],
+            "status": job["status"],
+            "application_status": entry["status"],
+            "type": job["type"],
+            "budget_amount": job["budget_amount"],
+            "applied_at": entry["created_at"],
+        }
+        if job["type"] == JobType.CONTRACTUAL and job["id"] in bid_job_ids:
+            # The worker's own quotation and a readable bid status (never other bids)
+            item["my_quotation"] = bid_total_quotation(entry)
+            item["bid_status_label"] = worker_bid_status_label(entry, job)
+        applied_jobs.append(item)
 
     applied_jobs.sort(key=lambda x: x["applied_at"], reverse=True)
     return applied_jobs
@@ -2219,7 +2572,7 @@ async def build_worker_applications(worker_id: str) -> List[Dict[str, Any]]:
 
 @api_router.get("/worker/applications")
 async def get_worker_applications(
-    current_user: User = Depends(require_role(UserRole.WORKER)),
+    current_user: User = Depends(require_worker_with_profile),
 ):
     return await build_worker_applications(current_user.id)
 
@@ -2228,6 +2581,7 @@ async def get_worker_applications(
 async def get_worker_dashboard_data(current_user: User = Depends(get_current_user)):
     if current_user.role != UserRole.WORKER:
         raise HTTPException(status_code=403, detail="Only workers can access this data")
+    await require_worker_with_profile(current_user)
 
     applied_jobs = await build_worker_applications(current_user.id)
 
@@ -2292,16 +2646,21 @@ async def assign_job(
     if not job_doc or job_doc["customer_id"] != current_user.id:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    if job_doc["type"] == JobType.CONTRACTUAL:
+        # Contractual jobs are hired through bidding: the customer selects a bid and
+        # the worker accepts it (see contract_bidding_routes.py)
+        raise HTTPException(
+            status_code=400,
+            detail="Contractual jobs are hired by selecting a bid on the job's Bids tab.",
+        )
+
     if job_doc["status"] != JobStatus.OPEN:
         raise HTTPException(
             status_code=400, detail="Job is not available for assignment"
         )
 
-    # Find the worker's pending application (daily) or bid (contractual)
-    if job_doc["type"] == JobType.DAILY:
-        offers, not_found = db.applications, "Application not found"
-    else:
-        offers, not_found = db.bids, "Bid not found"
+    # Find the worker's pending application
+    offers, not_found = db.applications, "Application not found"
 
     offer = await offers.find_one(
         {"job_id": job_id, "worker_id": worker_id, "status": ApplicationStatus.PENDING}
@@ -2309,12 +2668,8 @@ async def assign_job(
     if not offer:
         raise HTTPException(status_code=404, detail=not_found)
 
-    if job_doc["type"] == JobType.DAILY:
-        # For daily jobs, use the fixed budget
-        final_amount = job_doc["budget_amount"]
-    else:
-        # For contractual jobs, use the bid amount
-        final_amount = offer["bid_amount"] + offer.get("visiting_charge", 0)
+    # Daily jobs use the fixed budget
+    final_amount = job_doc["budget_amount"]
 
     # Claim the job atomically so two concurrent assignments cannot both succeed
     claimed = await db.jobs.update_one(
@@ -2342,44 +2697,6 @@ async def assign_job(
     )
     await db.assignments.replace_one(
         {"job_id": job_id}, assignment.model_dump(), upsert=True
-    )
-
-    # Automatically create Scope Agreement upon hiring worker
-    scope_agreement_doc = {
-        "id": str(uuid.uuid4()),
-        "job_id": job_id,
-        "bid_id": offer.get("id") if isinstance(offer, dict) else getattr(offer, "id", None),
-        "customer_id": current_user.id,
-        "worker_id": worker_id,
-        "job_title": job_doc.get("title", "Service Agreement"),
-        "work_included": [job_doc.get("description", "Standard service execution")],
-        "work_not_included": ["Extra unlisted repair work"],
-        "agreed_price": float(final_amount),
-        "materials_responsibility": "Customer supplied",
-        "start_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        "start_time": "09:00 AM",
-        "expected_duration": "1 Day",
-        "warranty": "30 Days Service Warranty",
-        "additional_notes": "",
-        "status": "draft",
-        "customer_agreed_at": None,
-        "worker_agreed_at": None,
-        "history": [
-            {
-                "id": str(uuid.uuid4()),
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "actor_id": current_user.id,
-                "actor_role": "customer",
-                "action": "created",
-                "summary": f"Scope agreement automatically generated upon hiring worker for ₹{final_amount:g}",
-                "details": {}
-            }
-        ],
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "updated_at": datetime.now(timezone.utc).isoformat()
-    }
-    await db.scope_agreements.replace_one(
-        {"job_id": job_id}, scope_agreement_doc, upsert=True
     )
 
     # Notify worker
@@ -2944,10 +3261,39 @@ app.include_router(api_router)
 from admin_routes import admin_router  # noqa: E402  (imports names defined above)
 from new_features_routes import new_features_router
 from worker_verification_routes import worker_verification_router
+from help_center_routes import help_router
+from worker_profile_routes import worker_profile_router
+from customer_profile_routes import customer_profile_router  # noqa: E402
+from job_location_routes import job_location_router  # noqa: E402
+from contract_bidding_routes import (  # noqa: E402
+    bid_total_quotation,
+    contract_router,
+    maybe_sweep_contract_jobs,
+    publish_contract_job,
+    refresh_contract_job,
+    start_contract_sweeper,
+    stop_contract_sweeper,
+    sweep_due_contract_jobs,
+    worker_bid_status_label,
+)
+from announcement_routes import (  # noqa: E402
+    admin_announcements_router,
+    announcements_router,
+    maybe_process_due_announcements,
+    start_announcement_scheduler,
+    stop_announcement_scheduler,
+)
 
 app.include_router(admin_router, prefix="/api")
+app.include_router(admin_announcements_router)
+app.include_router(announcements_router)
 app.include_router(new_features_router)
 app.include_router(worker_verification_router)
+app.include_router(help_router)
+app.include_router(worker_profile_router)
+app.include_router(customer_profile_router)
+app.include_router(contract_router)
+app.include_router(job_location_router)
 
 
 
@@ -2979,4 +3325,6 @@ if STATIC_DIR.exists():
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    await stop_contract_sweeper()
+    await stop_announcement_scheduler()
     client.close()

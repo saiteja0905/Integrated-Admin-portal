@@ -9,13 +9,11 @@ def test_worker_identity_verification_two_stage_flow(client):
     adm_headers, adm_user = login(client, DEMO_ADMIN)
     cust_headers, cust_user = login(client, DEMO_CUSTOMER)
 
-    # 1. Upload Labour Certificate PDF
+    # 1. Labour Certificates are no longer collected
     pdf_content = b"%PDF-1.4 Fake PDF Content for Labour Certificate"
     pdf_file = {"file": ("my_certificate.pdf", io.BytesIO(pdf_content), "application/pdf")}
     cert_upload_res = client.post("/api/worker/verification/upload-doc?doc_type=labour_certificate", files=pdf_file, headers=wrk_headers)
-    assert cert_upload_res.status_code == 200, cert_upload_res.text
-    cert_data = cert_upload_res.json()
-    assert "filename" in cert_data
+    assert cert_upload_res.status_code == 400
 
     # 2. Upload Live Photo
     photo_content = b"\xff\xd8\xff\xe0\x00\x10JFIF Fake JPG photo stream"
@@ -30,8 +28,6 @@ def test_worker_identity_verification_two_stage_flow(client):
         "/api/worker/verification/submit",
         json={
             "aadhaar_number": "1234 5678 4521",
-            "labour_certificate_filename": cert_data["filename"],
-            "labour_certificate_name": cert_data["original_name"],
             "live_photo_filename": photo_data["filename"]
         },
         headers=wrk_headers
@@ -61,7 +57,7 @@ def test_worker_identity_verification_two_stage_flow(client):
     # 6. Admin rejects verification with reason (Stage 1 rejection)
     reject_res = client.post(
         f"/api/admin/worker-verifications/{verif_id}/reject",
-        json={"rejection_reason": "Labour certificate document signature is missing."},
+        json={"rejection_reason": "The live photograph is blurred."},
         headers=adm_headers
     )
     assert reject_res.status_code == 200
@@ -96,8 +92,6 @@ def test_worker_identity_verification_two_stage_flow(client):
         "/api/worker/verification/submit",
         json={
             "aadhaar_number": "1234 5678 4521",
-            "labour_certificate_filename": cert_data["filename"],
-            "labour_certificate_name": "labour_certificate_updated.pdf",
             "live_photo_filename": photo_data["filename"]
         },
         headers=wrk_headers
@@ -166,8 +160,8 @@ def test_worker_identity_verification_two_stage_flow(client):
             "end_time": "11:30",
             "officer_name": "Suresh Verma - Lead Officer",
             "officer_phone": "+91 91234 56789",
-            "instructions": "Please bring physical Aadhaar card and original Labour Certificate.",
-            "admin_notes": "Internal check: Verify trade certificate stamp with Telangana labour board."
+            "instructions": "Please bring your physical Aadhaar card and a government photo ID.",
+            "admin_notes": "Internal check: Compare the worker with the submitted live photograph."
         },
         headers=adm_headers
     )
@@ -302,7 +296,7 @@ def test_worker_identity_verification_two_stage_flow(client):
 
     pass_res = client.post(
         f"/api/admin/worker-verifications/{verif_id}/record-outcome",
-        json={"outcome": "PASSED", "outcome_reason": "Aadhaar and labour certificate verified in-person. Biometrics match."},
+        json={"outcome": "PASSED", "outcome_reason": "Aadhaar verified in person and matches the live photograph."},
         headers=adm_headers
     )
     assert pass_res.status_code == 200
@@ -349,12 +343,7 @@ def test_worker_verification_document_view_and_appointment_editing(client):
     wrk_headers, wrk_user = login(client, DEMO_WORKER)
     adm_headers, adm_user = login(client, DEMO_ADMIN)
 
-    # 1. Upload Labour Certificate PDF and Live Photo
-    pdf_content = b"%PDF-1.4 Fake PDF Certificate"
-    pdf_file = {"file": ("certificate.pdf", io.BytesIO(pdf_content), "application/pdf")}
-    cert_res = client.post("/api/worker/verification/upload-doc?doc_type=labour_certificate", files=pdf_file, headers=wrk_headers)
-    assert cert_res.status_code == 200
-
+    # 1. Upload Live Photo
     photo_content = b"\xff\xd8\xff\xe0\x00\x10JFIF Live Photo"
     photo_file = {"file": ("selfie.jpg", io.BytesIO(photo_content), "image/jpeg")}
     photo_res = client.post("/api/worker/verification/upload-doc?doc_type=live_photo", files=photo_file, headers=wrk_headers)
@@ -364,9 +353,7 @@ def test_worker_verification_document_view_and_appointment_editing(client):
     submit_res = client.post(
         "/api/worker/verification/submit",
         json={
-            "aadhaar_number": "9876 5432 1098",
-            "labour_certificate_filename": cert_res.json()["filename"],
-            "labour_certificate_name": "certificate.pdf",
+            "aadhaar_number": "1098 7654 3210",
             "live_photo_filename": photo_res.json()["filename"]
         },
         headers=wrk_headers
@@ -419,7 +406,7 @@ def test_worker_verification_document_view_and_appointment_editing(client):
             "venue_address": "New Tech Boulevard, Hyderabad - 500081",
             "officer_name": "Officer Rajesh Verma",
             "officer_phone": "+91 99887 76655",
-            "instructions": "Updated: Please bring original Labour Certificate and Aadhaar.",
+            "instructions": "Updated: Please bring your original Aadhaar card.",
             "admin_notes": "Officer updated due to shift rotation."
         },
         headers=adm_headers
@@ -436,4 +423,116 @@ def test_worker_verification_document_view_and_appointment_editing(client):
     wrk_updated = client.get("/api/worker/verification/status", headers=wrk_headers).json()
     assert wrk_updated["appointment"]["location_name"] == "Updated Sanyuth Center"
     assert wrk_updated["appointment"]["officer_name"] == "Officer Rajesh Verma"
+
+
+PNG_PHOTO = b"\x89PNG\r\n\x1a\n" + b"fake png body"
+
+
+def upload_photo(client, headers, name="selfie.png", content=PNG_PHOTO):
+    return client.post("/api/worker/verification/upload-doc?doc_type=live_photo",
+                       files={"file": (name, io.BytesIO(content), "image/png")}, headers=headers)
+
+
+def test_verification_needs_only_aadhaar_and_a_live_photo(client):
+    from tests.test_contract_bidding import FREELANCER, make_worker
+    wrk_headers, _ = make_worker(client, "9000000771", FREELANCER, "Kiran Kumar")
+    adm_headers, _ = login(client, DEMO_ADMIN)
+
+    # No Labour Certificate anywhere: upload and document requests for it are refused
+    pdf = {"file": ("certificate.pdf", io.BytesIO(b"%PDF-1.4 certificate"), "application/pdf")}
+    assert client.post("/api/worker/verification/upload-doc?doc_type=labour_certificate", files=pdf, headers=wrk_headers).status_code == 400
+    assert client.post("/api/worker/verification/upload-doc?doc_type=live_photo", files=pdf, headers=wrk_headers).status_code == 400
+
+    photo = upload_photo(client, wrk_headers)
+    assert photo.status_code == 200, photo.text
+    photo_name = photo.json()["filename"]
+
+    # Only a photo saved by upload-doc can be submitted (no other file on the server)
+    for bad in ("../../server.py", "..\\server.py", "photo.jpg", "/etc/passwd", ""):
+        bad_res = client.post("/api/worker/verification/submit",
+                              json={"aadhaar_number": "1234 5678 9012", "live_photo_filename": bad}, headers=wrk_headers)
+        assert bad_res.status_code == 422, bad
+    missing = client.post("/api/worker/verification/submit",
+                          json={"aadhaar_number": "1234 5678 9012",
+                                "live_photo_filename": "00000000-0000-4000-8000-000000000000.jpg"}, headers=wrk_headers)
+    assert missing.status_code == 400
+
+    submitted = client.post("/api/worker/verification/submit",
+                            json={"aadhaar_number": "1234 5678 9012", "live_photo_filename": photo_name}, headers=wrk_headers)
+    assert submitted.status_code == 200, submitted.text
+    body = submitted.json()
+    assert body["status"] == "PENDING_VERIFICATION" and body["aadhaar_last_four"] == "9012"
+    assert not any("labour" in key for key in body)
+    verif_id = body["id"]
+
+    # Saved correctly: the Aadhaar is stored only encrypted, never as plain digits
+    import asyncio
+    import server
+    record = asyncio.run(server.db.worker_verifications.find_one({"id": verif_id}))
+    assert record["live_photo_filename"] == photo_name and "labour_certificate_filename" not in record
+    assert "123456789012" not in str(record) and record["aadhaar_encrypted"]
+
+    # The admin sees the request, the worker's real trade and the photograph (as PNG)
+    listed = next(v for v in client.get("/api/admin/worker-verifications", headers=adm_headers).json() if v["id"] == verif_id)
+    assert listed["worker_trade"] == "Electrical, Repair"
+    assert not any("labour" in key for key in listed)
+    detail = client.get(f"/api/admin/worker-verifications/{verif_id}", headers=adm_headers).json()
+    assert not any("labour" in key for key in detail)
+    admin_photo = client.get(f"/api/admin/worker-verifications/{verif_id}/document/live_photo", headers=adm_headers)
+    assert admin_photo.status_code == 200 and admin_photo.headers["content-type"] == "image/png"
+    assert admin_photo.content == PNG_PHOTO
+    assert client.get(f"/api/admin/worker-verifications/{verif_id}/document/labour_certificate", headers=adm_headers).status_code == 400
+    worker_photo = client.get("/api/worker/verification/document/live_photo", headers=wrk_headers)
+    assert worker_photo.status_code == 200 and worker_photo.headers["content-type"] == "image/png"
+
+    # Venue details go to this worker, with instructions that no longer mention a certificate
+    approve = client.post(f"/api/admin/worker-verifications/{verif_id}/approve-documents", headers=adm_headers)
+    assert approve.status_code == 200
+    day = (datetime.now(timezone.utc) + timedelta(days=3)).strftime("%Y-%m-%d")
+    scheduled = client.post(f"/api/admin/worker-verifications/{verif_id}/schedule-appointment", json={
+        "location_name": "Vijayawada Verification Centre", "venue_address": "MG Road, Vijayawada",
+        "appointment_date": day, "start_time": "11:00", "end_time": "12:00",
+        "officer_name": "Officer Rao", "officer_phone": "9876500001", "instructions": ""}, headers=adm_headers)
+    assert scheduled.status_code == 200, scheduled.text
+    assert "Labour" not in scheduled.json()["instructions"]
+    seen = client.get("/api/worker/verification/status", headers=wrk_headers).json()
+    assert seen["status"] == "IN_PERSON_SCHEDULED"
+    assert seen["appointment"]["location_name"] == "Vijayawada Verification Centre"
+    assert seen["appointment"]["venue_address"] == "MG Road, Vijayawada"
+
+    # Status updates reach the worker
+    outcome = client.post(f"/api/admin/worker-verifications/{verif_id}/record-outcome",
+                          json={"outcome": "PASSED", "outcome_reason": "Matched the live photograph."}, headers=adm_headers)
+    assert outcome.status_code == 200, outcome.text
+    final = client.get("/api/worker/verification/status", headers=wrk_headers).json()
+    assert final["status"] == "FULLY_VERIFIED" and final["is_verified"] is True
+
+
+def test_existing_labour_certificate_records_are_kept(client):
+    import asyncio
+    import uuid
+    import server
+    wrk_headers, wrk_user = login(client, DEMO_WORKER)
+    adm_headers, _ = login(client, DEMO_ADMIN)
+    old_id = str(uuid.uuid4())
+    asyncio.run(server.db.worker_verifications.insert_one({
+        "id": old_id, "worker_id": wrk_user["id"], "worker_name": wrk_user["name"], "worker_phone": wrk_user["phone"],
+        "aadhaar_last_four": "0000", "labour_certificate_filename": "old-certificate.pdf",
+        "labour_certificate_name": "my_certificate.pdf", "live_photo_filename": "old-photo.jpg",
+        "status": "REJECTED", "stage1_status": "REJECTED", "stage2_status": "NOT_SCHEDULED",
+        "submitted_at": datetime.now(timezone.utc)}))
+
+    # Older records still open for the admin and the worker
+    assert client.get(f"/api/admin/worker-verifications/{old_id}", headers=adm_headers).status_code == 200
+    assert client.get("/api/worker/verification/status", headers=wrk_headers).json()["status"] == "REJECTED"
+
+    # Resubmitting with only a live photo keeps the earlier certificate details in the record
+    photo = upload_photo(client, wrk_headers).json()["filename"]
+    resubmitted = client.post("/api/worker/verification/submit",
+                              json={"aadhaar_number": "1234 5678 0001", "live_photo_filename": photo}, headers=wrk_headers)
+    assert resubmitted.status_code == 200 and resubmitted.json()["id"] == old_id
+    record = asyncio.run(server.db.worker_verifications.find_one({"id": old_id}))
+    assert record["labour_certificate_filename"] == "old-certificate.pdf"
+    assert record["labour_certificate_name"] == "my_certificate.pdf"
+    assert record["live_photo_filename"] == photo and record["status"] == "PENDING_VERIFICATION"
 

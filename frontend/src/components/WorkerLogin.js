@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { 
   Lock, 
@@ -18,6 +18,9 @@ import { toast } from 'sonner';
 import axios from 'axios';
 import { API, getErrorMessage } from '../lib/api';
 import { signInWithGoogle, checkRedirectResult } from '../lib/firebase';
+import { SanyuthLogo } from './SanyuthLogo';
+import { ConfirmPasswordField, getConfirmPasswordError } from './ConfirmPasswordField';
+import { WorkerRegistrationHelp } from './WorkerRegistrationHelp';
 
 export const WorkerLogin = () => {
   const [isLogin, setIsLogin] = useState(true);
@@ -31,7 +34,20 @@ export const WorkerLogin = () => {
   });
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [confirmTouched, setConfirmTouched] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const confirmPasswordRef = useRef(null);
   const navigate = useNavigate();
+
+  const confirmPasswordError = !isLogin && confirmTouched
+    ? getConfirmPasswordError(formData.password, confirmPassword)
+    : null;
+
+  const switchMode = (loginMode) => {
+    setIsLogin(loginMode);
+    setConfirmTouched(false);
+  };
 
   useEffect(() => {
     // Handle redirect Google sign-in callback
@@ -59,11 +75,12 @@ export const WorkerLogin = () => {
     handleRedirect();
   }, []);
 
-  const handleLoginSuccess = (tokenData) => {
+  // New accounts continue to the Worker Profile Setup; on login the app checks profile completion
+  const handleLoginSuccess = (tokenData, nextPath = '/dashboard') => {
     localStorage.setItem('token', tokenData.access_token);
     axios.defaults.headers.common['Authorization'] = `Bearer ${tokenData.access_token}`;
     toast.success(`Welcome, ${tokenData.user?.name || 'Worker'}!`);
-    window.location.href = '/dashboard';
+    window.location.href = nextPath;
   };
 
   const handleGoogleSignIn = async () => {
@@ -91,6 +108,11 @@ export const WorkerLogin = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!isLogin && getConfirmPasswordError(formData.password, confirmPassword)) {
+      setConfirmTouched(true);
+      confirmPasswordRef.current?.focus();
+      return;
+    }
     setLoading(true);
 
     try {
@@ -119,7 +141,7 @@ export const WorkerLogin = () => {
           ...(email ? { email: email.toLowerCase() } : {})
         };
         const response = await axios.post(`${API}/auth/register`, payload);
-        handleLoginSuccess(response.data);
+        handleLoginSuccess(response.data, '/worker-profile-setup');
       }
     } catch (error) {
       toast.error(getErrorMessage(error, 'Authentication failed'));
@@ -129,10 +151,13 @@ export const WorkerLogin = () => {
   };
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-orange-50 to-amber-50 flex items-center justify-center p-4">
+    <div className="relative min-h-screen bg-gradient-to-br from-orange-50 to-amber-50 flex items-center justify-center p-4 pt-16 sm:pt-4">
+      {/* Top-right help (video + guides); opens in a popup so the forms below keep their state */}
+      <WorkerRegistrationHelp />
       <div className="max-w-md w-full my-6">
         {/* Worker Portal Header Branding */}
         <div className="text-center mb-6">
+          <SanyuthLogo className="w-20 h-20 rounded-xl shadow-sm mx-auto mb-3" />
           <h1 className="text-4xl font-extrabold text-orange-600 tracking-tight">Sanyuth</h1>
           <p className="text-gray-600 font-medium text-sm mt-0.5">Worker Partner Portal</p>
           <div className="inline-flex items-center px-3.5 py-1 rounded-full text-xs font-bold bg-orange-100 text-orange-800 border border-orange-200 mt-2.5">
@@ -150,7 +175,7 @@ export const WorkerLogin = () => {
               className={`flex-1 py-2 px-4 rounded-lg text-sm font-bold transition-all ${
                 isLogin ? 'bg-white shadow-sm text-gray-900' : 'text-gray-500 hover:text-gray-700'
               }`}
-              onClick={() => setIsLogin(true)}
+              onClick={() => switchMode(true)}
             >
               Worker Login
             </button>
@@ -159,7 +184,7 @@ export const WorkerLogin = () => {
               className={`flex-1 py-2 px-4 rounded-lg text-sm font-bold transition-all ${
                 !isLogin ? 'bg-white shadow-sm text-gray-900' : 'text-gray-500 hover:text-gray-700'
               }`}
-              onClick={() => setIsLogin(false)}
+              onClick={() => switchMode(false)}
             >
               Join as Worker
             </button>
@@ -267,6 +292,19 @@ export const WorkerLogin = () => {
                 </button>
               </div>
             </div>
+
+            {!isLogin && (
+              <ConfirmPasswordField
+                ref={confirmPasswordRef}
+                id="worker-confirm-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                onBlur={() => confirmPassword && setConfirmTouched(true)}
+                error={confirmPasswordError}
+                showPassword={showConfirmPassword}
+                onToggleShow={() => setShowConfirmPassword(!showConfirmPassword)}
+              />
+            )}
 
             <button
               type="submit"

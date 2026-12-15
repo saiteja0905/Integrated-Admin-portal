@@ -3,6 +3,7 @@ import { Send, Phone, Shield, AlertCircle, CheckCircle2, Clock } from 'lucide-re
 import { toast } from 'sonner';
 import axios from 'axios';
 import { API, getErrorMessage } from '../lib/api';
+import { formatClockTime } from '../lib/time';
 
 export const ChatSystem = ({ jobId, currentUser, otherUser }) => {
   const [messages, setMessages] = useState([]);
@@ -60,9 +61,7 @@ export const ChatSystem = ({ jobId, currentUser, otherUser }) => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
-  const formatTime = (timestamp) => {
-    return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  };
+  const formatTime = (timestamp) => formatClockTime(timestamp);
 
   const formatDate = (timestamp) => {
     const date = new Date(timestamp);

@@ -1,16 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
-  ShieldCheck, 
-  FileText, 
-  Camera, 
+  ShieldCheck,
+  Camera,
   CheckCircle2, 
   AlertCircle, 
   ArrowRight, 
   ArrowLeft, 
   Upload, 
-  RefreshCw, 
-  Trash2, 
-  Eye, 
+  RefreshCw,
+  Eye,
   Lock, 
   User, 
   Phone, 
@@ -27,6 +25,7 @@ import {
 import { toast } from 'sonner';
 import axios from 'axios';
 import { API, getErrorMessage } from '../lib/api';
+import { formatLocalDateTime, formatTimeRange } from '../lib/time';
 
 export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
   const [step, setStep] = useState(1); // 1: Personal, 2: Identity, 3: Review, 4: Status
@@ -35,11 +34,9 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
 
   // Form State
   const [aadhaarRaw, setAadhaarRaw] = useState('');
-  const [certFile, setCertFile] = useState(null); // { filename, original_name }
   const [photoFile, setPhotoFile] = useState(null); // { filename, original_name, dataUrl }
 
   // Uploading / Camera States
-  const [uploadingCert, setUploadingCert] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [isCameraOpen, setIsCameraOpen] = useState(false);
@@ -82,46 +79,6 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
   const cleanAadhaar = aadhaarRaw.replace(/\D/g, '');
   const isAadhaarValid = cleanAadhaar.length === 12;
   const maskedAadhaarDisplay = isAadhaarValid ? `XXXX XXXX ${cleanAadhaar.slice(8)}` : '';
-
-  // Labour Certificate Upload Handler
-  const handleCertSelect = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-      toast.error('Only PDF files are allowed for Labour Certificate.');
-      return;
-    }
-
-    if (file.size > 10 * 1024 * 1024) {
-      toast.error('PDF file size must be less than 10MB.');
-      return;
-    }
-
-    try {
-      setUploadingCert(true);
-      const token = localStorage.getItem('token');
-      const formData = new FormData();
-      formData.append('file', file);
-
-      const res = await axios.post(`${API}/worker/verification/upload-doc?doc_type=labour_certificate`, formData, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'multipart/form-data'
-        }
-      });
-
-      setCertFile({
-        filename: res.data.filename,
-        original_name: res.data.original_name || file.name
-      });
-      toast.success('Labour Certificate PDF uploaded successfully!');
-    } catch (err) {
-      toast.error(getErrorMessage(err, 'Failed to upload Labour Certificate PDF'));
-    } finally {
-      setUploadingCert(false);
-    }
-  };
 
   // Camera Handlers for Live Photograph
   const startCamera = async () => {
@@ -215,10 +172,6 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
       toast.error('Please enter a valid 12-digit Aadhaar number.');
       return;
     }
-    if (!certFile?.filename) {
-      toast.error('Please upload your Labour Certificate PDF.');
-      return;
-    }
     if (!photoFile?.filename) {
       toast.error('Please capture/upload your Live Photograph.');
       return;
@@ -231,8 +184,6 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
         `${API}/worker/verification/submit`,
         {
           aadhaar_number: cleanAadhaar,
-          labour_certificate_filename: certFile.filename,
-          labour_certificate_name: certFile.original_name,
           live_photo_filename: photoFile.filename
         },
         { headers: { Authorization: `Bearer ${token}` } }
@@ -316,9 +267,9 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
                    isApptCancelled ? 'Your appointment was cancelled. Sanyuth Admin will arrange a new slot shortly.' :
                    isApptNoShow ? 'You were marked as a no-show. Please wait for rescheduling or contact your verification desk.' :
                    isApptFailed ? 'In-person verification could not be cleared. Please contact admin for next steps.' :
-                   isStage1Approved ? 'Your Aadhaar and Labour Certificate have passed review. In-person appointment will be scheduled soon.' :
+                   isStage1Approved ? 'Your Aadhaar details and live photograph have passed review. In-person appointment will be scheduled soon.' :
                    isStage1Rejected ? 'Action required: One or more submitted documents require changes.' :
-                   'Your Aadhaar details and Labour Certificate have been submitted and are under admin review.'}
+                   'Your Aadhaar details and live photograph have been submitted and are under admin review.'}
                 </p>
               </div>
             </div>
@@ -344,7 +295,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
                 <span>1. Documents</span>
               </div>
               <p className="text-xs font-semibold text-emerald-900">Submitted</p>
-              <span className="text-[10px] text-emerald-700">Aadhaar &amp; Labour PDF</span>
+              <span className="text-[10px] text-emerald-700">Aadhaar &amp; Live Photo</span>
             </div>
 
             {/* Step 2: Admin Document Review */}
@@ -516,7 +467,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
                   {appt.appointment_date}
                 </p>
                 <p className="text-xs font-semibold text-blue-700">
-                  Time Slot: {appt.start_time} - {appt.end_time} (24h)
+                  Time Slot: {formatTimeRange(appt.start_time, appt.end_time)}
                 </p>
               </div>
 
@@ -568,14 +519,10 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
               </h4>
               <p className="text-xs text-amber-900 leading-relaxed">{appt.instructions}</p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 border-t border-amber-200/80">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-amber-200/80">
                 <div className="bg-white p-2.5 rounded-lg border border-amber-200 text-xs font-bold text-gray-800 flex items-center">
                   <Check className="w-4 h-4 text-emerald-600 mr-1.5 flex-shrink-0" />
                   Original Physical Aadhaar
-                </div>
-                <div className="bg-white p-2.5 rounded-lg border border-amber-200 text-xs font-bold text-gray-800 flex items-center">
-                  <Check className="w-4 h-4 text-emerald-600 mr-1.5 flex-shrink-0" />
-                  Physical Labour Certificate
                 </div>
                 <div className="bg-white p-2.5 rounded-lg border border-amber-200 text-xs font-bold text-gray-800 flex items-center">
                   <Check className="w-4 h-4 text-emerald-600 mr-1.5 flex-shrink-0" />
@@ -593,7 +540,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
             Submitted Verification Details
           </h3>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="p-4 bg-gray-50 rounded-xl border border-gray-100 space-y-1">
               <div className="text-xs text-gray-500 font-semibold uppercase">Aadhaar Card</div>
               <div className="text-base font-bold text-gray-900 flex items-center">
@@ -602,16 +549,6 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
               </div>
               <span className="text-[11px] text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded font-bold inline-block">
                 ✓ Masked &amp; Secured
-              </span>
-            </div>
-
-            <div className="p-4 bg-gray-50 rounded-xl border border-gray-100 space-y-1">
-              <div className="text-xs text-gray-500 font-semibold uppercase">Labour Certificate</div>
-              <div className="text-sm font-bold text-gray-900 truncate">
-                {statusData.labour_certificate_name || 'labour_certificate.pdf'}
-              </div>
-              <span className="text-[11px] text-blue-700 bg-blue-100 px-2 py-0.5 rounded font-bold inline-block">
-                ✓ PDF Uploaded
               </span>
             </div>
 
@@ -628,7 +565,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
           </div>
 
           <div className="text-xs text-gray-500 pt-2 border-t flex justify-between items-center">
-            <span>Submitted: {statusData.submitted_at ? new Date(statusData.submitted_at).toLocaleString() : 'N/A'}</span>
+            <span>Submitted: {statusData.submitted_at ? formatLocalDateTime(statusData.submitted_at) : 'N/A'}</span>
             <span className="font-semibold capitalize text-orange-600">Overall Status: {statusData.status}</span>
           </div>
         </div>
@@ -647,7 +584,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
           <div>
             <span className="text-xs uppercase font-extrabold tracking-wider text-orange-100">Verification Wizard</span>
             <h1 className="text-2xl font-bold">Worker Identity Verification</h1>
-            <p className="text-xs text-orange-100 mt-0.5">Submit your official Aadhaar and Labour documents to become a verified worker on Sanyuth.</p>
+            <p className="text-xs text-orange-100 mt-0.5">Submit your Aadhaar number and a live photograph to become a verified worker on Sanyuth.</p>
           </div>
         </div>
       </div>
@@ -722,7 +659,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
         <div className="bg-white p-6 rounded-2xl border border-gray-200 shadow-sm space-y-6">
           <div>
             <h2 className="text-lg font-bold text-gray-900">Step 2 — Identity Verification Documents</h2>
-            <p className="text-xs text-gray-500 mt-1">Submit your 12-digit Aadhaar number, Labour Certificate PDF, and Live Photograph.</p>
+            <p className="text-xs text-gray-500 mt-1">Submit your 12-digit Aadhaar number and a Live Photograph.</p>
           </div>
 
           {/* 1. Aadhaar Number Input */}
@@ -760,53 +697,10 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
             </div>
           </div>
 
-          {/* 2. Labour Certificate Upload */}
-          <div className="p-5 bg-blue-50/40 rounded-2xl border border-blue-200 space-y-3">
-            <label className="block text-sm font-bold text-gray-900">
-              2. Labour Certificate (PDF Format) <span className="text-red-500">*</span>
-            </label>
-            <p className="text-xs text-gray-500">Upload your government-issued labour or trade certificate in PDF format (Max 10MB).</p>
-
-            {certFile ? (
-              <div className="bg-white p-4 rounded-xl border border-emerald-300 flex justify-between items-center">
-                <div className="flex items-center space-x-3">
-                  <FileText className="w-8 h-8 text-rose-600" />
-                  <div>
-                    <p className="text-sm font-bold text-gray-900">{certFile.original_name}</p>
-                    <span className="text-xs font-bold text-emerald-700">✓ PDF Uploaded Successfully</span>
-                  </div>
-                </div>
-                <div className="flex space-x-2">
-                  <label className="px-3 py-1.5 border border-gray-300 rounded-lg text-xs font-bold hover:bg-gray-50 cursor-pointer">
-                    Replace
-                    <input type="file" accept=".pdf,application/pdf" onChange={handleCertSelect} className="hidden" />
-                  </label>
-                  <button
-                    onClick={() => setCertFile(null)}
-                    className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <label className="border-2 border-dashed border-blue-300 rounded-2xl p-6 flex flex-col items-center justify-center cursor-pointer hover:bg-blue-50/80 transition bg-white text-center">
-                {uploadingCert ? (
-                  <Loader2 className="w-8 h-8 text-blue-600 animate-spin mb-2" />
-                ) : (
-                  <Upload className="w-8 h-8 text-blue-600 mb-2" />
-                )}
-                <span className="text-sm font-bold text-blue-900">Click to Select Labour Certificate PDF</span>
-                <span className="text-xs text-gray-400 mt-1">Accepts PDF files up to 10MB</span>
-                <input type="file" accept=".pdf,application/pdf" onChange={handleCertSelect} className="hidden" disabled={uploadingCert} />
-              </label>
-            )}
-          </div>
-
-          {/* 3. Live Photograph Capture */}
+          {/* 2. Live Photograph Capture */}
           <div className="p-5 bg-purple-50/40 rounded-2xl border border-purple-200 space-y-3">
             <label className="block text-sm font-bold text-gray-900">
-              3. Live Photograph <span className="text-red-500">*</span>
+              2. Live Photograph <span className="text-red-500">*</span>
             </label>
             <p className="text-xs text-gray-500">Take a current photograph of yourself using your device camera for worker verification.</p>
 
@@ -880,7 +774,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
 
             <button
               onClick={() => setStep(3)}
-              disabled={!isAadhaarValid || !certFile || !photoFile}
+              disabled={!isAadhaarValid || !photoFile}
               className="px-6 py-2.5 bg-orange-600 text-white rounded-xl font-bold shadow hover:bg-orange-700 transition disabled:opacity-50 flex items-center"
             >
               Next: Review
@@ -913,20 +807,6 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
               </span>
             </div>
 
-            {/* Labour Cert Summary */}
-            <div className="p-4 bg-gray-50 rounded-xl border flex justify-between items-center">
-              <div>
-                <span className="text-xs font-bold text-gray-500 uppercase">Labour Certificate PDF</span>
-                <p className="text-sm font-bold text-gray-900 flex items-center mt-0.5">
-                  <FileText className="w-4 h-4 text-rose-600 mr-1.5" />
-                  {certFile?.original_name}
-                </p>
-              </div>
-              <span className="text-xs font-bold text-emerald-700 bg-emerald-100 px-3 py-1 rounded-full">
-                ✓ Uploaded
-              </span>
-            </div>
-
             {/* Live Photo Summary */}
             <div className="p-4 bg-gray-50 rounded-xl border flex justify-between items-center">
               <div className="flex items-center space-x-3">
@@ -949,7 +829,7 @@ export const WorkerVerification = ({ currentUser, onVerificationChange }) => {
           {/* Submission Notice */}
           <div className="p-4 bg-amber-50 rounded-xl border border-amber-200 text-xs text-amber-900 space-y-1">
             <p className="font-bold">⚠️ Before Submitting:</p>
-            <p>Your worker profile status will become <strong>Verification Pending</strong>. Admin officers will review your Labour Certificate PDF and Live Photograph against your registered details before verifying your account.</p>
+            <p>Your worker profile status will become <strong>Verification Pending</strong>. Admin officers will review your Aadhaar details and Live Photograph against your registered details before verifying your account.</p>
           </div>
 
           <div className="flex justify-between pt-4 border-t">

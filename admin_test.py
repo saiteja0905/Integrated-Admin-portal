@@ -328,12 +328,10 @@ class ShidhaanAdminTester:
         # Test creating an announcement
         announcement_data = {
             "title": "Platform Maintenance Notice",
-            "message": "The platform will undergo scheduled maintenance on Sunday from 2 AM to 4 AM IST.",
+            "description": "The platform will undergo scheduled maintenance on Sunday from 2 AM to 4 AM IST.",
             "target_audience": "all",
-            "type": "info",
             "priority": "normal",
-            "start_date": datetime.now().isoformat(),
-            "end_date": (datetime.now().replace(hour=23, minute=59)).isoformat()
+            "action": "publish"
         }
         
         success, response = self.make_request('POST', '/admin/announcements', announcement_data, token=self.tokens['admin'])
@@ -341,8 +339,8 @@ class ShidhaanAdminTester:
             announcement_response = response.json()
             self.log_test("Create platform announcement", 'message' in announcement_response)
             
-            if 'notification_count' in announcement_response:
-                print(f"   📢 Announcement sent to {announcement_response['notification_count']} users")
+            stats = announcement_response['announcement']['stats']
+            print(f"   📢 Announcement sent to {stats['total_recipients']} users")
         else:
             self.log_test("Create platform announcement", False, str(response))
 

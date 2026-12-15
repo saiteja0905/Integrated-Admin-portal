@@ -1,6 +1,5 @@
-# FastAPI Router for 5 New Sanyuth Features
+# FastAPI Router for the additional Sanyuth features (day planner, fair start, Ask a Pro)
 import logging
-import random
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Dict, Any
@@ -9,15 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query, Body
 from pydantic import BaseModel
 
 from new_features_models import (
-    ScopeAgreement, ScopeAgreementCreate, ScopeAgreementUpdate,
-    AgreementChangeRequest, ChangeRequestCreate, ChangeRequestRespond, ChangeHistoryItem,
     WorkerDayPlan, PlannerTimelineItem, QuickBidRequest,
-    FamilyAddress, FamilyAddressCreate, ParentBookingStatusUpdate, ParentOTPVerify, ParentSupportRequest,
     NewWorkerEligibility, NewWorkerBidHighlight,
     ProQuestion, ProQuestionCreate, ProAnswer, ProAnswerCreate, MarkHelpfulRequest
 )
 from map_service import map_service, haversine_distance_km
-from notification_service import notification_service
+from geo_location import confirmed_coordinates, exact_location, public_location, valid_coordinates
 
 logger = logging.getLogger(__name__)
 
@@ -31,347 +27,6 @@ def get_db():
 def get_current_user_dep():
     from server import get_current_user
     return get_current_user
-
-# =============================================================================
-# FEATURE 1: SCOPE AGREEMENT CARD ENDPOINTS
-# =============================================================================
-
-@new_features_router.post("/api/agreements", response_model=ScopeAgreement)
-async def create_scope_agreement(
-    payload: ScopeAgreementCreate,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    # Check if job exists
-    job = await db.jobs.find_one({"id": payload.job_id})
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    # Check assignment
-    assignment = await db.assignments.find_one({"job_id": payload.job_id})
-    if not assignment:
-        raise HTTPException(status_code=400, detail="Job must be assigned to create an agreement")
-
-    customer_id = job["customer_id"]
-    worker_id = assignment["worker_id"]
-
-    # Only customer or assigned worker can instantiate
-    if current_user.id not in [customer_id, worker_id] and current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="Not authorized to create agreement for this job")
-
-    # Check existing agreement
-    existing = await db.scope_agreements.find_one({"job_id": payload.job_id})
-    if existing:
-        existing.pop("_id", None)
-        return ScopeAgreement(**existing)
-
-    initial_history = [
-        ChangeHistoryItem(
-            actor_id=current_user.id,
-            actor_role=current_user.role,
-            action="created",
-            summary=f"Scope agreement created for ₹{payload.agreed_price}"
-        )
-    ]
-
-    agreement = ScopeAgreement(
-        job_id=payload.job_id,
-        bid_id=payload.bid_id,
-        customer_id=customer_id,
-        worker_id=worker_id,
-        job_title=job.get("title", "Service Agreement"),
-        work_included=payload.work_included,
-        work_not_included=payload.work_not_included,
-        agreed_price=payload.agreed_price,
-        materials_responsibility=payload.materials_responsibility,
-        start_date=payload.start_date,
-        start_time=payload.start_time,
-        expected_duration=payload.expected_duration,
-        warranty=payload.warranty,
-        additional_notes=payload.additional_notes,
-        status="draft",
-        history=initial_history
-    )
-
-    doc = agreement.model_dump()
-    await db.scope_agreements.insert_one(doc)
-    doc.pop("_id", None)
-    return ScopeAgreement(**doc)
-
-
-@new_features_router.get("/api/agreements/job/{job_id}", response_model=ScopeAgreement)
-async def get_scope_agreement_by_job(
-    job_id: str,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    agreement = await db.scope_agreements.find_one({"job_id": job_id})
-    if not agreement:
-        # Auto-create default draft agreement if job is assigned
-        job = await db.jobs.find_one({"id": job_id})
-        assignment = await db.assignments.find_one({"job_id": job_id})
-        if job and assignment:
-            default_agreement = ScopeAgreement(
-                job_id=job_id,
-                customer_id=job["customer_id"],
-                worker_id=assignment["worker_id"],
-                job_title=job.get("title", "Service Agreement"),
-                work_included=[job.get("description", "Standard service execution")],
-                work_not_included=["Extra unlisted repair work"],
-                agreed_price=float(assignment.get("final_amount", 1000.0)),
-                materials_responsibility="Customer supplied",
-                start_date=datetime.now().strftime("%Y-%m-%d"),
-                start_time="09:00 AM",
-                expected_duration="1 Day",
-                warranty="30 Days Service Warranty",
-                status="draft",
-                history=[ChangeHistoryItem(actor_id=job["customer_id"], actor_role="customer", action="created", summary="Auto-generated default scope agreement")]
-            )
-            doc = default_agreement.model_dump()
-            await db.scope_agreements.insert_one(doc)
-            doc.pop("_id", None)
-            return ScopeAgreement(**doc)
-        raise HTTPException(status_code=404, detail="Scope agreement not found for this job")
-
-    agreement.pop("_id", None)
-    return ScopeAgreement(**agreement)
-
-
-@new_features_router.put("/api/agreements/{agreement_id}", response_model=ScopeAgreement)
-async def update_scope_agreement(
-    agreement_id: str,
-    payload: ScopeAgreementUpdate,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    agreement = await db.scope_agreements.find_one({"id": agreement_id})
-    if not agreement:
-        raise HTTPException(status_code=404, detail="Scope agreement not found")
-
-    if current_user.id not in [agreement["customer_id"], agreement["worker_id"]] and current_user.role != "admin":
-        raise HTTPException(status_code=403, detail="Not authorized to modify this agreement")
-
-    update_fields = {}
-    changes_desc = []
-    for k, v in payload.model_dump(exclude_unset=True).items():
-        if v is not None:
-            update_fields[k] = v
-            changes_desc.append(f"{k} updated")
-
-    if not update_fields:
-        agreement.pop("_id", None)
-        return ScopeAgreement(**agreement)
-
-    # Reset explicit agreement stamps on edits if draft
-    update_fields["updated_at"] = datetime.now(timezone.utc)
-    update_fields["customer_agreed_at"] = None
-    update_fields["worker_agreed_at"] = None
-    update_fields["status"] = "draft"
-
-    history_item = ChangeHistoryItem(
-        actor_id=current_user.id,
-        actor_role=current_user.role,
-        action="edited",
-        summary=f"Agreement edited by {current_user.name}: {', '.join(changes_desc)}"
-    ).model_dump()
-
-    await db.scope_agreements.update_one(
-        {"id": agreement_id},
-        {
-            "$set": update_fields,
-            "$push": {"history": history_item}
-        }
-    )
-
-    updated = await db.scope_agreements.find_one({"id": agreement_id})
-    updated.pop("_id", None)
-    return ScopeAgreement(**updated)
-
-
-@new_features_router.post("/api/agreements/{agreement_id}/agree", response_model=ScopeAgreement)
-async def agree_to_scope_agreement(
-    agreement_id: str,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    agreement = await db.scope_agreements.find_one({"id": agreement_id})
-    if not agreement:
-        raise HTTPException(status_code=404, detail="Scope agreement not found")
-
-    now = datetime.now(timezone.utc)
-    updates = {"updated_at": now}
-    summary = ""
-
-    if current_user.id == agreement["customer_id"]:
-        updates["customer_agreed_at"] = now
-        summary = "Customer agreed to scope & terms."
-    elif current_user.id == agreement["worker_id"]:
-        updates["worker_agreed_at"] = now
-        summary = "Worker agreed to scope & terms."
-    elif current_user.role == "admin":
-        updates["customer_agreed_at"] = now
-        updates["worker_agreed_at"] = now
-        summary = "Admin verified and approved agreement."
-    else:
-        raise HTTPException(status_code=403, detail="Not authorized to agree to this contract")
-
-    # Check if both have agreed
-    cust_agreed = updates.get("customer_agreed_at") or agreement.get("customer_agreed_at")
-    wrk_agreed = updates.get("worker_agreed_at") or agreement.get("worker_agreed_at")
-
-    if cust_agreed and wrk_agreed:
-        updates["status"] = "active"
-        summary += " Agreement is now ACTIVE!"
-
-    history_item = ChangeHistoryItem(
-        actor_id=current_user.id,
-        actor_role=current_user.role,
-        action="agreed",
-        summary=summary
-    ).model_dump()
-
-    await db.scope_agreements.update_one(
-        {"id": agreement_id},
-        {
-            "$set": updates,
-            "$push": {"history": history_item}
-        }
-    )
-
-    updated = await db.scope_agreements.find_one({"id": agreement_id})
-    updated.pop("_id", None)
-    return ScopeAgreement(**updated)
-
-
-@new_features_router.post("/api/agreements/{agreement_id}/change-requests", response_model=AgreementChangeRequest)
-async def create_change_request(
-    agreement_id: str,
-    payload: ChangeRequestCreate,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    agreement = await db.scope_agreements.find_one({"id": agreement_id})
-    if not agreement:
-        raise HTTPException(status_code=404, detail="Agreement not found")
-
-    if current_user.id not in [agreement["customer_id"], agreement["worker_id"]]:
-        raise HTTPException(status_code=403, detail="Not authorized to request changes")
-
-    requested_by = "customer" if current_user.id == agreement["customer_id"] else "worker"
-
-    cr = AgreementChangeRequest(
-        agreement_id=agreement_id,
-        job_id=agreement["job_id"],
-        requested_by=requested_by,
-        requester_id=current_user.id,
-        description=payload.description,
-        price_change=payload.price_change,
-        new_agreed_price=payload.new_agreed_price,
-        schedule_change=payload.schedule_change,
-        additional_notes=payload.additional_notes,
-        status="pending"
-    )
-
-    doc = cr.model_dump()
-    await db.agreement_change_requests.insert_one(doc)
-
-    history_item = ChangeHistoryItem(
-        actor_id=current_user.id,
-        actor_role=current_user.role,
-        action="change_requested",
-        summary=f"Change Request created: {payload.description} (Price change: ₹{payload.price_change:+.2f})"
-    ).model_dump()
-
-    await db.scope_agreements.update_one(
-        {"id": agreement_id},
-        {"$push": {"history": history_item}}
-    )
-
-    doc.pop("_id", None)
-    return AgreementChangeRequest(**doc)
-
-
-@new_features_router.get("/api/agreements/{agreement_id}/change-requests", response_model=List[AgreementChangeRequest])
-async def list_change_requests(
-    agreement_id: str,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    crs = await db.agreement_change_requests.find({"agreement_id": agreement_id}).to_list(length=100)
-    for cr in crs:
-        cr.pop("_id", None)
-    return [AgreementChangeRequest(**cr) for cr in crs]
-
-
-@new_features_router.post("/api/agreements/change-requests/{request_id}/respond", response_model=AgreementChangeRequest)
-async def respond_change_request(
-    request_id: str,
-    payload: ChangeRequestRespond,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    cr = await db.agreement_change_requests.find_one({"id": request_id})
-    if not cr:
-        raise HTTPException(status_code=404, detail="Change request not found")
-
-    agreement = await db.scope_agreements.find_one({"id": cr["agreement_id"]})
-    if not agreement:
-        raise HTTPException(status_code=404, detail="Associated agreement not found")
-
-    # The other party responds
-    if current_user.id == cr["requester_id"] and current_user.role != "admin":
-        raise HTTPException(status_code=400, detail="Cannot approve/decline your own change request")
-
-    now = datetime.now(timezone.utc)
-    await db.agreement_change_requests.update_one(
-        {"id": request_id},
-        {
-            "$set": {
-                "status": payload.status,
-                "response_notes": payload.response_notes,
-                "responded_at": now
-            }
-        }
-    )
-
-    if payload.status == "approved":
-        # Apply approved change to agreement history & updated price
-        history_item = ChangeHistoryItem(
-            actor_id=current_user.id,
-            actor_role=current_user.role,
-            action="change_approved",
-            summary=f"Approved change request: {cr['description']} -> New Price: ₹{cr['new_agreed_price']}"
-        ).model_dump()
-
-        await db.scope_agreements.update_one(
-            {"id": cr["agreement_id"]},
-            {
-                "$set": {
-                    "agreed_price": cr["new_agreed_price"],
-                    "updated_at": now
-                },
-                "$push": {
-                    "work_included": f"Approved Change: {cr['description']}",
-                    "history": history_item
-                }
-            }
-        )
-    else:
-        history_item = ChangeHistoryItem(
-            actor_id=current_user.id,
-            actor_role=current_user.role,
-            action="change_declined",
-            summary=f"Declined change request: {cr['description']}"
-        ).model_dump()
-
-        await db.scope_agreements.update_one(
-            {"id": cr["agreement_id"]},
-            {"$push": {"history": history_item}}
-        )
-
-    updated_cr = await db.agreement_change_requests.find_one({"id": request_id})
-    updated_cr.pop("_id", None)
-    return AgreementChangeRequest(**updated_cr)
 
 
 # =============================================================================
@@ -390,105 +45,106 @@ async def get_worker_day_plan(
     target_date = date or datetime.now().strftime("%Y-%m-%d")
     worker_id = current_user.id
 
-    # 1. Fetch worker's assigned jobs
+    # 1. The worker's jobs that are still active and still assigned to them (an old
+    # assignment row never grants access once the job is cancelled or reassigned)
     assignments = await db.assignments.find({"worker_id": worker_id}).to_list(length=50)
     assigned_job_ids = [a["job_id"] for a in assignments]
 
-    scheduled_jobs = await db.jobs.find({"id": {"$in": assigned_job_ids}}).to_list(length=50)
+    scheduled_jobs = [
+        job
+        for job in await db.jobs.find(
+            {"id": {"$in": assigned_job_ids}, "status": {"$in": ["assigned", "in_progress"]}}
+        ).to_list(length=50)
+        if job.get("type") != "contractual" or job.get("assigned_worker_id") == worker_id
+    ]
 
     timeline_items: List[PlannerTimelineItem] = []
     total_earnings = 0.0
 
+    # Start from the worker's own saved location only if it is real; never a default
     loc_obj = getattr(current_user, "location", None)
     if isinstance(loc_obj, dict):
-        current_lat = loc_obj.get("lat", 17.4456)
-        current_lng = loc_obj.get("lng", 78.3772)
+        start_lat, start_lng = loc_obj.get("lat"), loc_obj.get("lng")
     elif loc_obj:
-        current_lat = getattr(loc_obj, "lat", 17.4456)
-        current_lng = getattr(loc_obj, "lng", 78.3772)
+        start_lat, start_lng = getattr(loc_obj, "lat", None), getattr(loc_obj, "lng", None)
     else:
-        current_lat, current_lng = 17.4456, 78.3772
-    last_lat, last_lng = current_lat, current_lng
+        start_lat = start_lng = None
+    last_point = (float(start_lat), float(start_lng)) if valid_coordinates(start_lat, start_lng) else None
+
+    def fmt_hour(hour: int) -> str:
+        return f"{hour:02d}:00 AM" if hour < 12 else f"{(hour - 12 if hour > 12 else 12):02d}:00 PM"
 
     base_time = 10  # 10:00 AM
 
     for idx, job in enumerate(scheduled_jobs):
-        loc = job.get("location", {})
-        job_lat = loc.get("lat", 17.44 + idx * 0.01)
-        job_lng = loc.get("lng", 78.37 + idx * 0.01)
+        loc = job.get("location") or {}
+        exact = exact_location(loc)
+        coords = confirmed_coordinates(loc)  # None for unverified / placeholder locations
 
-        map_data = map_service.calculate_distance_and_time(last_lat, last_lng, job_lat, job_lng)
+        map_data = None
+        if coords and last_point:
+            map_data = map_service.calculate_distance_and_time(last_point[0], last_point[1], coords[0], coords[1])
 
-        # Add Travel item if distance > 0
-        if map_data["distance_km"] > 0.2 and idx > 0:
-            travel_item = PlannerTimelineItem(
-                type="travel",
-                title=f"Travel to {job.get('title', 'Next Location')}",
-                location=loc.get("address", "Next Site"),
-                lat=job_lat,
-                lng=job_lng,
-                start_time=f"{base_time:02d}:00 AM" if base_time < 12 else f"{(base_time-12 if base_time>12 else 12):02d}:00 PM",
-                end_time=f"{(base_time):02d}:{map_data['travel_time_minutes']:02d} AM",
-                estimated_duration_minutes=map_data["travel_time_minutes"],
-                distance_km=map_data["distance_km"],
-                travel_time_minutes=map_data["travel_time_minutes"],
-                status="scheduled"
+        if map_data and map_data["distance_km"] > 0.2 and idx > 0:
+            timeline_items.append(
+                PlannerTimelineItem(
+                    type="travel",
+                    title=f"Travel to {job.get('title', 'Next Location')}",
+                    location=exact["address"] or "Next Site",
+                    lat=coords[0],
+                    lng=coords[1],
+                    start_time=fmt_hour(base_time),
+                    end_time=f"{base_time:02d}:{map_data['travel_time_minutes'] % 60:02d} {'AM' if base_time < 12 else 'PM'}",
+                    estimated_duration_minutes=map_data["travel_time_minutes"],
+                    distance_km=map_data["distance_km"],
+                    travel_time_minutes=map_data["travel_time_minutes"],
+                    status="scheduled"
+                )
             )
-            timeline_items.append(travel_item)
             base_time += 1
 
-        start_str = f"{base_time:02d}:00 AM" if base_time < 12 else f"{(base_time-12 if base_time>12 else 12):02d}:00 PM"
-        end_time_val = base_time + 2
-        end_str = f"{end_time_val:02d}:00 AM" if end_time_val < 12 else f"{(end_time_val-12 if end_time_val>12 else 12):02d}:00 PM"
-
-        earnings = float(job.get("budget_amount", 1500.0))
+        earnings = float(job.get("budget_amount") or 0.0)
         total_earnings += earnings
 
-        job_item = PlannerTimelineItem(
-            type="job",
-            job_id=job["id"],
-            title=job.get("title", "Assigned Job"),
-            category=job.get("category", "General"),
-            location=loc.get("address", "Hyderabad"),
-            lat=job_lat,
-            lng=job_lng,
-            start_time=start_str,
-            end_time=end_str,
-            estimated_duration_minutes=120,
-            estimated_earnings=earnings,
-            distance_km=map_data["distance_km"],
-            status="scheduled"
+        timeline_items.append(
+            PlannerTimelineItem(
+                type="job",
+                job_id=job["id"],
+                title=job.get("title", "Assigned Job"),
+                category=job.get("category", "General"),
+                location=exact["address"] or "Address not available",
+                lat=coords[0] if coords else None,
+                lng=coords[1] if coords else None,
+                start_time=fmt_hour(base_time),
+                end_time=fmt_hour(base_time + 2),
+                estimated_duration_minutes=120,
+                estimated_earnings=earnings,
+                distance_km=map_data["distance_km"] if map_data else None,
+                status="scheduled"
+            )
         )
-        timeline_items.append(job_item)
         base_time += 2
-        last_lat, last_lng = job_lat, job_lng
+        if coords:
+            last_point = coords
 
-    # 2. Find suggested nearby open jobs
+    # 2. Suggested open jobs: approximate area only (no address, coordinates or
+    # distance to the exact spot before the worker is hired)
     open_jobs = await db.jobs.find({"status": "open", "id": {"$nin": assigned_job_ids}}).to_list(length=10)
     suggested_items: List[PlannerTimelineItem] = []
 
-    for idx, open_j in enumerate(open_jobs[:3]):
-        loc = open_j.get("location", {})
-        sugg_lat = loc.get("lat", 17.45 + idx * 0.015)
-        sugg_lng = loc.get("lng", 78.38 + idx * 0.015)
-
-        map_data = map_service.calculate_distance_and_time(last_lat, last_lng, sugg_lat, sugg_lng)
-
+    for open_j in open_jobs[:3]:
+        area = public_location(open_j.get("location"))
         suggested_items.append(
             PlannerTimelineItem(
                 type="suggestion",
                 job_id=open_j["id"],
                 title=open_j.get("title", "Nearby Job Suggestion"),
                 category=open_j.get("category", "Service"),
-                location=loc.get("address", "Nearby Location"),
-                lat=sugg_lat,
-                lng=sugg_lng,
+                location=area["address"],
                 start_time=f"{(base_time+1):02d}:00 PM",
                 end_time=f"{(base_time+2):02d}:00 PM",
                 estimated_duration_minutes=60,
-                estimated_earnings=float(open_j.get("budget_amount", 500.0)),
-                distance_km=map_data["distance_km"],
-                travel_time_minutes=map_data["travel_time_minutes"],
+                estimated_earnings=float(open_j.get("budget_amount") or 0.0),
                 status="suggested"
             )
         )
@@ -515,6 +171,12 @@ async def quick_bid_suggested_job(
     job = await db.jobs.find_one({"id": payload.job_id})
     if not job:
         raise HTTPException(status_code=404, detail="Suggested job not found")
+    if job.get("type") == "contractual":
+        # Contractual jobs take one full quotation per worker, submitted from the job page
+        raise HTTPException(
+            status_code=400,
+            detail="Contractual jobs need a full quotation. Open the job and use Submit Your Bid.",
+        )
 
     # Create bid in `bids` collection
     bid_doc = {
@@ -531,236 +193,6 @@ async def quick_bid_suggested_job(
     await db.jobs.update_one({"id": payload.job_id}, {"$inc": {"bids_count": 1}})
 
     return {"message": "1-Tap bid placed successfully from Day Planner!", "bid_id": bid_doc["id"]}
-
-
-# =============================================================================
-# FEATURE 3: BOOK FOR PARENTS / FAMILY MODE ENDPOINTS
-# =============================================================================
-
-@new_features_router.post("/api/family/addresses", response_model=FamilyAddress)
-async def create_family_address(
-    payload: FamilyAddressCreate,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    fa = FamilyAddress(
-        customer_id=current_user.id,
-        parent_name=payload.parent_name,
-        parent_phone=payload.parent_phone,
-        address=payload.address,
-        city=payload.city,
-        preferred_language=payload.preferred_language,
-        landmark=payload.landmark
-    )
-    doc = fa.model_dump()
-    await db.family_addresses.insert_one(doc)
-    doc.pop("_id", None)
-    return FamilyAddress(**doc)
-
-
-@new_features_router.get("/api/family/addresses", response_model=List[FamilyAddress])
-async def list_family_addresses(
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    docs = await db.family_addresses.find({"customer_id": current_user.id}).to_list(length=100)
-    for d in docs:
-        d.pop("_id", None)
-    return [FamilyAddress(**d) for d in docs]
-
-
-@new_features_router.delete("/api/family/addresses/{address_id}")
-async def delete_family_address(
-    address_id: str,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    res = await db.family_addresses.delete_one({"id": address_id, "customer_id": current_user.id})
-    if res.deleted_count == 0:
-        raise HTTPException(status_code=404, detail="Parent address not found")
-class FamilyBookingCreate(BaseModel):
-    title: str
-    description: str
-    category: str = "skilled"
-    budget_amount: float
-    parent_name: str
-    parent_phone: str
-    address: str
-    city: str = "Hyderabad"
-    preferred_language: str = "Telugu"
-
-
-@new_features_router.post("/api/family/bookings")
-async def create_family_booking(
-    payload: FamilyBookingCreate,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    otp = f"{random.randint(1000, 9999)}"
-    job_doc = {
-        "id": str(uuid.uuid4()),
-        "customer_id": current_user.id,
-        "type": "daily",
-        "category": payload.category,
-        "title": payload.title,
-        "description": payload.description,
-        "photos": [],
-        "location": {"lat": 17.44, "lng": 78.38, "address": f"{payload.address}, {payload.city}"},
-        "budget_amount": payload.budget_amount,
-        "is_budget_negotiable": False,
-        "status": "open",
-        "parent_name": payload.parent_name,
-        "parent_phone": payload.parent_phone,
-        "parent_otp": otp,
-        "parent_otp_verified": False,
-        "preferred_language": payload.preferred_language,
-        "arrival_status": "assigned",
-        "created_at": datetime.now(timezone.utc),
-        "applications_count": 0,
-        "bids_count": 0
-    }
-    await db.jobs.insert_one(job_doc)
-
-    await notification_service.send_parent_booking_sms(
-        parent_phone=payload.parent_phone,
-        parent_name=payload.parent_name,
-        service_name=payload.title,
-        worker_name="Service Professional",
-        otp=otp,
-        language=payload.preferred_language
-    )
-
-    return {"message": "Family booking created successfully!", "job_id": job_doc["id"], "parent_otp": otp}
-
-
-@new_features_router.get("/api/family/bookings/{job_id}")
-async def get_parent_booking_details(
-    job_id: str,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    job = await db.jobs.find_one({"id": job_id})
-    if not job:
-        raise HTTPException(status_code=404, detail="Booking not found")
-
-    assignment = await db.assignments.find_one({"job_id": job_id})
-    worker_info = None
-    if assignment:
-        worker = await db.users.find_one({"id": assignment["worker_id"]})
-        if worker:
-            worker_info = {
-                "name": worker.get("name", "Assigned Worker"),
-                "phone": worker.get("phone", ""),
-                "rating_avg": worker.get("rating_avg", 5.0),
-                "photo": "/uploads/worker-avatar.png"
-            }
-
-    # Fetch parent details
-    parent_otp = job.get("parent_otp", "4829")
-    otp_verified = job.get("parent_otp_verified", False)
-
-    return {
-        "job_id": job_id,
-        "title": job.get("title", "Family Booking"),
-        "customer_id": job.get("customer_id"),
-        "parent_name": job.get("parent_name", "Parent"),
-        "parent_phone": job.get("parent_phone", ""),
-        "address": job.get("location", {}).get("address", ""),
-        "preferred_language": job.get("preferred_language", "English"),
-        "arrival_status": job.get("arrival_status", "assigned"),
-        "job_status": job.get("status", "assigned"),
-        "otp": parent_otp,
-        "otp_verified": otp_verified,
-        "worker": worker_info,
-        "before_photos": job.get("before_photos", []),
-        "after_photos": job.get("after_photos", []),
-        "support_button": "Need Help?"
-    }
-
-
-@new_features_router.post("/api/family/bookings/{job_id}/verify-otp")
-async def verify_parent_arrival_otp(
-    job_id: str,
-    payload: ParentOTPVerify,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    job = await db.jobs.find_one({"id": job_id})
-    if not job:
-        raise HTTPException(status_code=404, detail="Booking not found")
-
-    expected_otp = str(job.get("parent_otp", "4829"))
-    if payload.otp.strip() != expected_otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code. Please ask the parent for the 4-digit OTP.")
-
-    await db.jobs.update_one(
-        {"id": job_id},
-        {"$set": {"parent_otp_verified": True, "arrival_status": "arrived"}}
-    )
-
-    return {"message": "Parent OTP verified successfully! Worker marked as ARRIVED on site.", "verified": True}
-
-
-@new_features_router.post("/api/family/bookings/{job_id}/status")
-async def update_parent_booking_status(
-    job_id: str,
-    payload: ParentBookingStatusUpdate,
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    job = await db.jobs.find_one({"id": job_id})
-    if not job:
-        raise HTTPException(status_code=404, detail="Booking not found")
-
-    updates = {"arrival_status": payload.arrival_status}
-    if payload.before_photos:
-        updates["before_photos"] = payload.before_photos
-    if payload.after_photos:
-        updates["after_photos"] = payload.after_photos
-
-    if payload.arrival_status == "completed":
-        updates["status"] = "completed"
-
-    await db.jobs.update_one({"id": job_id}, {"$set": updates})
-
-    # Trigger notification mock
-    if job.get("parent_phone"):
-        await notification_service.send_status_update_whatsapp(
-            parent_phone=job["parent_phone"],
-            status=payload.arrival_status,
-            worker_name=current_user.name
-        )
-
-    return {"message": f"Parent booking status updated to '{payload.arrival_status}'"}
-
-
-@new_features_router.post("/api/family/bookings/{job_id}/support", response_model=ParentSupportRequest)
-async def request_parent_support(
-    job_id: str,
-    message: str = Body(default="Parent requested support assistance.", embed=True),
-    current_user: Any = Depends(get_current_user_dep())
-):
-    db = get_db()
-    job = await db.jobs.find_one({"id": job_id})
-    parent_name = job.get("parent_name", current_user.name) if job else current_user.name
-    parent_phone = job.get("parent_phone", getattr(current_user, "phone", "")) if job else ""
-
-    sr = ParentSupportRequest(
-        job_id=job_id,
-        customer_id=current_user.id,
-        parent_name=parent_name,
-        parent_phone=parent_phone,
-        message=message,
-        status="open"
-    )
-    doc = sr.model_dump()
-    await db.family_support_requests.insert_one(doc)
-    doc.pop("_id", None)
-    return ParentSupportRequest(**doc)
-
-
-# Helper for Body embed
-from fastapi import Body
 
 
 # =============================================================================

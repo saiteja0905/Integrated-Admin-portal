@@ -1,7 +1,6 @@
 # Admin Portal Routes for Shidhaan Marketplace
 import logging
 import re
-import uuid
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Dict, Any, Literal
 
@@ -11,7 +10,6 @@ from pydantic import BaseModel, Field, ValidationError
 from admin_models import (
     AdminRole,
     AdminDashboardStats,
-    Announcement,
     Dispute,
     DisputeAction,
     KYCVerification,
@@ -23,7 +21,9 @@ logger = logging.getLogger(__name__)
 
 admin_router = APIRouter(prefix="/admin", tags=["admin"])
 
-from server import get_current_user, User, UserRole, db
+from server import get_current_user, User, UserRole, db, is_authorized_admin_email, AUTHORIZED_ADMIN_EMAILS
+from contract_bidding_routes import worker_display_details
+from customer_profile_routes import phone_is_placeholder, to_profile
 
 
 # Payments that count as platform revenue
@@ -60,16 +60,72 @@ async def get_user_or_404(user_id: str) -> Dict[str, Any]:
     return user
 
 
+# The demo admin account is an admin by its phone number (see server.issue_token)
+DEMO_ADMIN_PHONE = "9876543212"
+# Authorized admin accounts created automatically get a generated 98xxxxxxxx number
+GENERATED_ADMIN_PHONE_RE = re.compile(r"^98[0-9]{8}$")
+AUTO_SUSPEND_REASON = f"Automatically suspended after {MAX_ACTIVE_STRIKES} strikes"
+
+
+def effective_role(doc: Dict[str, Any]) -> str:
+    """The role the account actually gets when it signs in (same rules as server.issue_token)."""
+    if is_authorized_admin_email(doc.get("email")) or doc.get("phone") == DEMO_ADMIN_PHONE:
+        return UserRole.ADMIN
+    role = str(doc.get("role") or "").strip().lower()
+    return UserRole.WORKER if role == UserRole.WORKER else UserRole.CUSTOMER
+
+
+def admin_account_filter() -> Dict[str, Any]:
+    emails = "|".join(re.escape(e) for e in sorted(AUTHORIZED_ADMIN_EMAILS))
+    return {"$or": [
+        {"email": {"$regex": f"^({emails})$", "$options": "i"}},
+        {"phone": DEMO_ADMIN_PHONE},
+    ]}
+
+
+def display_phone(doc: Dict[str, Any], role: str) -> Optional[str]:
+    """The real mobile number, or None when the account only has a generated one."""
+    phone = doc.get("phone")
+    if role == UserRole.ADMIN:
+        generated = str(doc.get("id", "")).startswith("admin-") and GENERATED_ADMIN_PHONE_RE.match(phone or "")
+        return None if generated or not phone else phone
+    return None if phone_is_placeholder(doc) else phone
+
+
+async def strike_counts(user_ids: List[str]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    if not user_ids:
+        return counts
+    async for strike in db.user_strikes.find({"user_id": {"$in": user_ids}}, {"_id": 0, "user_id": 1}):
+        counts[strike["user_id"]] = counts.get(strike["user_id"], 0) + 1
+    return counts
+
+
 # Request / response models
-class AdminUserView(User):
+class AdminUserView(BaseModel):
+    """One row of the User Management table."""
+    id: str
+    name: str = "User"
+    email: Optional[str] = None
+    phone: Optional[str] = None  # None when the account has no real mobile number
+    role: str
     status: str = "active"
+    profile_photo_url: Optional[str] = None
+    verification_status: Optional[str] = None  # workers only
+    is_verified: bool = False
     kyc_verified: bool = False
+    rating_avg: float = 0.0
+    reviews_count: int = 0
+    strike_count: int = 0
+    created_at: Optional[Any] = None
 
 
 class StrikeRequest(BaseModel):
     reason: str = Field(default="policy_violation", max_length=100)
     description: str = Field(min_length=1, max_length=2000)
     severity: Literal["low", "medium", "high", "critical"] = "medium"
+    # One id per admin action: resending the same request never records a second strike
+    request_id: Optional[str] = Field(default=None, max_length=100)
 
 
 class SuspendRequest(BaseModel):
@@ -105,17 +161,6 @@ class ConfigUpdate(BaseModel):
     value: Any
     category: str = Field(min_length=1, max_length=50)
     description: str = Field(default="", max_length=500)
-
-
-class AnnouncementRequest(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
-    message: str = Field(min_length=1, max_length=2000)
-    target_audience: Literal["all", "customers", "workers", "specific_users"] = "all"
-    target_user_ids: List[str] = []
-    type: str = "info"
-    priority: Literal["low", "normal", "high"] = "normal"
-    start_date: Optional[datetime] = None
-    end_date: Optional[datetime] = None
 
 
 # =============================================================================
@@ -197,38 +242,84 @@ async def get_all_users(
     skip: int = Query(0, ge=0),
     current_user: User = Depends(require_admin_role())
 ):
-    """Get all users with filtering and search"""
-    filter_dict: Dict[str, Any] = {}
+    """All customer, worker and admin accounts, with filtering, search and paging. Read only."""
+    conditions: List[Dict[str, Any]] = []
 
-    if role:
-        filter_dict["role"] = role
+    # Roles follow the same rules as sign-in, so every account is listed under its real role
+    if role == UserRole.ADMIN:
+        conditions.append(admin_account_filter())
+    elif role == UserRole.WORKER:
+        conditions += [{"role": UserRole.WORKER}, {"$nor": [admin_account_filter()]}]
+    elif role == UserRole.CUSTOMER:
+        conditions += [{"role": {"$ne": UserRole.WORKER}}, {"$nor": [admin_account_filter()]}]
 
     if status == "suspended":
-        filter_dict["status"] = "suspended"
+        conditions.append({"status": "suspended"})
     elif status == "active":
-        filter_dict["status"] = {"$ne": "suspended"}
-    elif status == "pending_verification":
-        filter_dict["kyc_verified"] = {"$ne": True}
+        conditions.append({"status": {"$ne": "suspended"}})
 
     if search and search.strip():
         pattern = re.escape(search.strip())
-        filter_dict["$or"] = [
+        conditions.append({"$or": [
             {"name": {"$regex": pattern, "$options": "i"}},
             {"phone": {"$regex": pattern, "$options": "i"}},
             {"email": {"$regex": pattern, "$options": "i"}}
-        ]
+        ]})
 
+    filter_dict: Dict[str, Any] = {"$and": conditions} if conditions else {}
     users = (
         await db.users.find(filter_dict, {"_id": 0, "password_hash": 0})
-        .sort("created_at", -1)
+        .sort([("created_at", -1), ("id", 1)])
         .skip(skip)
         .limit(limit)
         .to_list(limit)
     )
-    return [
-        AdminUserView(**{**user, "status": user.get("status") or "active"})
-        for user in users
-    ]
+
+    roles = {u["id"]: effective_role(u) for u in users}
+    worker_ids = [uid for uid, r in roles.items() if r == UserRole.WORKER]
+    worker_photos = {
+        p["user_id"]: p.get("profile_photo_url")
+        for p in await db.worker_profiles.find(
+            {"user_id": {"$in": worker_ids}}, {"_id": 0, "user_id": 1, "profile_photo_url": 1}
+        ).to_list(length=None)
+    } if worker_ids else {}
+    strikes = await strike_counts([u["id"] for u in users if roles[u["id"]] != UserRole.ADMIN])
+
+    rows = []
+    for user in users:
+        user_role = roles[user["id"]]
+        is_worker = user_role == UserRole.WORKER
+        rows.append(AdminUserView(
+            id=user["id"],
+            name=user.get("name") or "User",
+            email=user.get("email") or None,
+            phone=display_phone(user, user_role),
+            role=user_role,
+            status=user.get("status") or "active",
+            # Workers: the photo from their worker profile; customers/admins: their account picture
+            profile_photo_url=worker_photos.get(user["id"]) if is_worker else user.get("profile_photo_url"),
+            verification_status=(user.get("verification_status") or "NOT_SUBMITTED") if is_worker else None,
+            is_verified=bool(user.get("is_verified")),
+            kyc_verified=bool(user.get("kyc_verified")),
+            rating_avg=float(user.get("rating_avg") or 0.0),
+            reviews_count=int(user.get("reviews_count") or 0),
+            strike_count=strikes.get(user["id"], 0),
+            created_at=user.get("created_at"),
+        ))
+    return rows
+
+
+def worker_details_view(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """The worker-profile fields an admin needs to identify and understand the worker."""
+    keys = (
+        "profile_photo_url", "worker_type", "worker_designation", "shop_name", "primary_skill",
+        "additional_skills", "skills", "shop_work_types", "shop_work_type_other", "skill_level",
+        "experience_years", "city", "state", "pin_code", "service_mode", "preferred_service_areas",
+        "service_landmark", "service_radius_km", "shop_address", "shop_landmark", "shop_city",
+        "shop_state", "shop_pin_code", "completed_jobs", "cancelled_jobs",
+    )
+    return {k: profile.get(k) for k in keys}
+
 
 @admin_router.get("/users/{user_id}/activity")
 async def get_user_activity(
@@ -262,9 +353,45 @@ async def get_user_activity(
 
     user_view = {k: v for k, v in user.items() if k not in ("password_hash", "_id")}
     user_view["status"] = user.get("status") or "active"
+    role = effective_role(user)
+    user_view["role"] = role
+    user_view["phone"] = display_phone(user, role)
+
+    # Strike history is kept for good; the count includes strikes from before a reactivation
+    strike_docs = await db.user_strikes.find({"user_id": user_id}, {"_id": 0}).sort("issued_at", -1).to_list(length=None)
+    issuers = {
+        u["id"]: u.get("name")
+        for u in await db.users.find(
+            {"id": {"$in": list({s.get("issued_by") for s in strike_docs})}}, {"_id": 0, "id": 1, "name": 1}
+        ).to_list(length=None)
+    } if strike_docs else {}
+    strike_history = [
+        {
+            "id": s.get("id"),
+            "reason": s.get("reason"),
+            "description": s.get("description"),
+            "severity": s.get("severity"),
+            "issued_at": s.get("issued_at"),
+            "issued_by_name": issuers.get(s.get("issued_by")) or "Admin",
+        }
+        for s in strike_docs
+    ]
+
+    # Customers: the details of their Customer Profile. Workers: their Worker Profile.
+    customer_profile = to_profile(user).model_dump() if role == UserRole.CUSTOMER else None
+    worker_profile = None
+    if role == UserRole.WORKER:
+        profile = await db.worker_profiles.find_one({"user_id": user_id}, {"_id": 0}) or {}
+        worker_profile = worker_details_view(profile)
+        worker_profile["display_line"] = (worker_display_details(profile) or {}).get("display_line")
+        user_view["verification_status"] = user.get("verification_status") or "NOT_SUBMITTED"
 
     return {
         "user": user_view,
+        "customer_profile": customer_profile,
+        "worker_profile": worker_profile,
+        "strike_count": len(strike_docs),
+        "strike_history": strike_history,
         "active_strikes": active_strikes,
         "jobs_posted": len(jobs) if user["role"] == "customer" else 0,
         "applications_sent": len(applications),
@@ -284,36 +411,53 @@ async def issue_user_strike(
     strike_data: StrikeRequest,
     current_user: User = Depends(require_admin_role())
 ):
-    """Issue a strike/warning to a user"""
+    """Issue a strike to a customer or worker. The third strike suspends the account."""
     target = await get_user_or_404(user_id)
-    if target.get("role") == UserRole.ADMIN:
-        raise HTTPException(status_code=400, detail="Admins cannot receive strikes")
+    if effective_role(target) == UserRole.ADMIN:
+        raise HTTPException(status_code=400, detail="Admin accounts cannot receive strikes")
 
     strike = UserStrike(
         user_id=user_id,
         reason=strike_data.reason,
-        description=strike_data.description,
+        description=strike_data.description.strip(),
         severity=strike_data.severity,
         issued_by=current_user.id
     )
-
-    await db.user_strikes.insert_one(strike.model_dump())
-
-    # Update user's strike count
-    strike_count = await db.user_strikes.count_documents({"user_id": user_id, "is_active": True})
-
-    # Auto-suspend if too many strikes
-    suspended = strike_count >= MAX_ACTIVE_STRIKES
-    if suspended:
-        await db.users.update_one(
-            {"id": user_id},
-            {"$set": {"status": "suspended", "suspended_at": datetime.now(timezone.utc)}}
+    doc = strike.model_dump()
+    created = True
+    if strike_data.request_id:
+        # A repeated request (double click, network retry) finds the strike it already made
+        doc["request_id"] = strike_data.request_id
+        result = await db.user_strikes.update_one(
+            {"user_id": user_id, "request_id": strike_data.request_id},
+            {"$setOnInsert": doc},
+            upsert=True,
         )
+        created = result.upserted_id is not None
+    else:
+        await db.user_strikes.insert_one(doc)
+
+    # Every strike counts, including strikes recorded before the account was reactivated
+    strike_count = await db.user_strikes.count_documents({"user_id": user_id})
+
+    suspended = False
+    if strike_count >= MAX_ACTIVE_STRIKES:
+        result = await db.users.update_one(
+            {"id": user_id, "status": {"$ne": "suspended"}},
+            {"$set": {
+                "status": "suspended",
+                "suspended_at": datetime.now(timezone.utc),
+                "suspended_by": current_user.id,
+                "suspension_reason": AUTO_SUSPEND_REASON,
+            }}
+        )
+        suspended = result.modified_count > 0
 
     return {
-        "message": "Strike issued successfully",
+        "message": "Strike issued successfully" if created else "This strike was already recorded",
         "total_strikes": strike_count,
         "suspended": suspended,
+        "status": "suspended" if suspended else (target.get("status") or "active"),
     }
 
 @admin_router.put("/users/{user_id}/suspend")
@@ -322,10 +466,12 @@ async def set_user_suspension(
     request: SuspendRequest,
     current_user: User = Depends(require_admin_role())
 ):
-    """Suspend or reactivate a user account"""
+    """Suspend or reactivate a customer or worker account. Strikes and all data are kept."""
     target = await get_user_or_404(user_id)
     if target["id"] == current_user.id:
         raise HTTPException(status_code=400, detail="You cannot suspend your own account")
+    if effective_role(target) == UserRole.ADMIN:
+        raise HTTPException(status_code=400, detail="Admin accounts cannot be suspended here")
 
     if request.suspend:
         await db.users.update_one(
@@ -339,16 +485,13 @@ async def set_user_suspension(
         )
         return {"message": "User suspended successfully", "status": "suspended"}
 
+    # Reactivation only changes the account status: the strike history and count stay as they are
     await db.users.update_one(
         {"id": user_id},
         {
             "$set": {"status": "active"},
             "$unset": {"suspended_at": "", "suspended_by": "", "suspension_reason": ""},
         }
-    )
-    # Clear active strikes so the next strike doesn't immediately re-suspend the user
-    await db.user_strikes.update_many(
-        {"user_id": user_id, "is_active": True}, {"$set": {"is_active": False}}
     )
     return {"message": "User reactivated successfully", "status": "active"}
 
@@ -729,79 +872,78 @@ async def update_platform_config(
     return {"message": "Configuration updated successfully"}
 
 # =============================================================================
-# COMMUNICATION TOOLS
-# =============================================================================
-
-@admin_router.post("/announcements")
-async def create_announcement(
-    announcement_data: AnnouncementRequest,
-    current_user: User = Depends(require_admin_role())
-):
-    """Create platform-wide announcement"""
-
-    announcement = Announcement(
-        title=announcement_data.title,
-        message=announcement_data.message,
-        target_audience=announcement_data.target_audience,
-        target_user_ids=announcement_data.target_user_ids,
-        announcement_type=announcement_data.type,
-        priority=announcement_data.priority,
-        start_date=announcement_data.start_date or datetime.now(timezone.utc),
-        end_date=announcement_data.end_date,
-        created_by=current_user.id
-    )
-
-    await db.announcements.insert_one(announcement.model_dump())
-
-    # Create notifications for target users
-    target_users = []
-    if announcement.target_audience == "all":
-        target_users = await db.users.find({}, {"_id": 0, "id": 1}).to_list(length=None)
-    elif announcement.target_audience in ["customers", "workers"]:
-        target_users = await db.users.find(
-            {"role": announcement.target_audience[:-1]}, {"_id": 0, "id": 1}
-        ).to_list(length=None)
-    elif announcement.target_user_ids:
-        target_users = [{"id": uid} for uid in announcement.target_user_ids]
-
-    # Create notifications (batch insert)
-    notifications = []
-    for user in target_users:
-        notification = {
-            "id": str(uuid.uuid4()),
-            "user_id": user["id"],
-            "type": "announcement",
-            "title": announcement.title,
-            "message": announcement.message,
-            "data": {"announcement_id": announcement.id},
-            "is_read": False,
-            "created_at": datetime.now(timezone.utc)
-        }
-        notifications.append(notification)
-
-    if notifications:
-        await db.notifications.insert_many(notifications)
-
-    return {"message": "Announcement created successfully", "notification_count": len(notifications)}
-
-
-# =============================================================================
 # ADMIN MONITORING FOR 5 NEW FEATURES
 # =============================================================================
 
-@admin_router.get("/scope-agreements")
-async def admin_list_scope_agreements(
+@admin_router.get("/hired-jobs")
+async def admin_list_hired_jobs(
+    limit: int = Query(200, ge=1, le=500),
     current_user: User = Depends(require_admin_role())
 ):
-    """List scope agreements and change requests for monitoring"""
-    agreements = await db.scope_agreements.find({}, {"_id": 0}).to_list(100)
-    change_requests = await db.agreement_change_requests.find({}, {"_id": 0}).to_list(100)
-    return {
-        "agreements": agreements,
-        "change_requests": change_requests,
-        "total_agreements": len(agreements),
-        "active_agreements": len([a for a in agreements if a.get("status") == "active"])
+    """Jobs with a hired worker and the final amount they were hired for."""
+    assignments = (
+        await db.assignments.find({}, {"_id": 0})
+        .sort("accepted_at", -1)
+        .limit(limit)
+        .to_list(length=None)
+    )
+    job_ids = [a["job_id"] for a in assignments]
+    jobs = {
+        j["id"]: j
+        for j in await db.jobs.find(
+            {"id": {"$in": job_ids}},
+            {"_id": 0, "id": 1, "title": 1, "type": 1, "status": 1, "customer_id": 1},
+        ).to_list(length=None)
     }
+    user_ids = {a["worker_id"] for a in assignments} | {
+        j["customer_id"] for j in jobs.values()
+    }
+    users = {
+        u["id"]: u
+        for u in await db.users.find(
+            {"id": {"$in": list(user_ids)}}, {"_id": 0, "id": 1, "name": 1, "phone": 1}
+        ).to_list(length=None)
+    }
+
+    def person(user_id: Optional[str]) -> Dict[str, Any]:
+        user = users.get(user_id) or {}
+        return {"name": user.get("name") or "Unknown user", "phone": user.get("phone")}
+
+    # Worker type / business details come from the existing worker profiles
+    contract_worker_ids = [
+        a["worker_id"] for a in assignments
+        if (jobs.get(a["job_id"]) or {}).get("type") == "contractual"
+    ]
+    profiles = {
+        p["user_id"]: p
+        for p in await db.worker_profiles.find(
+            {"user_id": {"$in": contract_worker_ids}}, {"_id": 0}
+        ).to_list(length=None)
+    } if contract_worker_ids else {}
+
+    hired_jobs = []
+    for assignment in assignments:
+        job = jobs.get(assignment["job_id"])
+        if not job:
+            continue
+        final_amount = assignment.get("final_amount")
+        is_contract = job.get("type") == "contractual"
+        details = worker_display_details(profiles.get(assignment.get("worker_id"))) if is_contract else None
+        hired_jobs.append({
+            "assignment_id": assignment.get("id"),
+            "job_id": job.get("id"),
+            "job_title": job.get("title") or "Untitled job",
+            "job_type": job.get("type"),
+            "status": job.get("status"),
+            "customer": person(job.get("customer_id")),
+            "worker": person(assignment.get("worker_id")),
+            # Contractual: the accepted quotation; daily: the fixed amount (unchanged)
+            "final_amount": float(final_amount) if final_amount is not None else None,
+            "amount_label": "Accepted quotation" if is_contract else None,
+            "worker_details": (details or {}).get("display_line") or None,
+            "hired_at": assignment.get("accepted_at"),
+        })
+    return {"hired_jobs": hired_jobs, "total": len(hired_jobs)}
 
 
 @admin_router.get("/job-chaining")
@@ -823,21 +965,6 @@ async def admin_get_job_chaining_analytics(
         "total_workers": len(workers),
         "workers_with_chained_jobs": chained_count,
         "average_jobs_per_active_worker": round(len(assignments) / max(1, len(counts)), 2)
-    }
-
-
-@admin_router.get("/family-bookings")
-async def admin_get_family_bookings(
-    current_user: User = Depends(require_admin_role())
-):
-    """List parent bookings and support requests"""
-    family_jobs = await db.jobs.find({"parent_phone": {"$exists": True, "$ne": ""}}, {"_id": 0}).to_list(100)
-    support_requests = await db.family_support_requests.find({}, {"_id": 0}).to_list(100)
-    return {
-        "family_bookings": family_jobs,
-        "support_requests": support_requests,
-        "total_family_bookings": len(family_jobs),
-        "open_support_requests": len([s for s in support_requests if s.get("status") == "open"])
     }
 
 

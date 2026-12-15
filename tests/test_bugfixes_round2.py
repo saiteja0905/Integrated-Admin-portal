@@ -98,7 +98,11 @@ def test_publishing_a_job_queries_only_candidate_workers(client):
             "category": "skilled",
             "title": "Plumbing repair needed",
             "description": "Leaking pipe in the bathroom",
-            "location": {"lat": 28.6139, "lng": 77.209, "address": "Connaught Place"},
+            # Distance matching only uses a location the customer confirmed on the map
+            "location": {
+                "lat": 28.6315, "lng": 77.2167, "address": "Connaught Place, New Delhi",
+                "confirmed": True,
+            },
             "budget_amount": 1500,
         },
         headers=customer_headers,

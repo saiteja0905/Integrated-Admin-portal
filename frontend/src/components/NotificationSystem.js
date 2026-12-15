@@ -1,20 +1,55 @@
 import React, { useState, useEffect } from 'react';
-import { Bell, Check, X, Briefcase, IndianRupee, MessageCircle, Star, AlertCircle } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { Bell, Check, X, Briefcase, IndianRupee, MessageCircle, Star, AlertCircle, Clock, Hammer, Megaphone } from 'lucide-react';
 import { toast } from 'sonner';
 import axios from 'axios';
 import { API } from '../lib/api';
+import { announcementPath, onNotificationsChanged } from '../lib/announcements';
+
+// Contractual bidding notifications open their job when clicked
+const CONTRACT_NOTIFICATION_TYPES = new Set([
+  'contract_posted', 'bid_received', 'bidding_closed', 'no_bids', 'bid_submitted',
+  'contract_invitation', 'contract_accepted', 'contract_declined', 'contract_no_response',
+  'invitation_expired', 'bid_not_selected'
+]);
+
+const contractIcon = (type) => {
+  switch (type) {
+    case 'contract_invitation':
+    case 'contract_accepted':
+      return <Hammer className="w-5 h-5 text-orange-600" />;
+    case 'contract_no_response':
+    case 'invitation_expired':
+    case 'bidding_closed':
+    case 'no_bids':
+      return <Clock className="w-5 h-5 text-amber-600" />;
+    case 'contract_posted':
+    case 'bid_submitted':
+    case 'contract_declined':
+    case 'bid_not_selected':
+      return <Briefcase className="w-5 h-5 text-blue-600" />;
+    default:
+      return null;
+  }
+};
 
 export const NotificationBell = () => {
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [isOpen, setIsOpen] = useState(false);
   const [loading, setLoading] = useState(false);
+  const navigate = useNavigate();
 
   useEffect(() => {
     fetchNotifications();
     // Poll for new notifications every 30 seconds
     const interval = setInterval(fetchNotifications, 30000);
-    return () => clearInterval(interval);
+    // Opening an announcement also marks its notification as read
+    const stopListening = onNotificationsChanged(fetchNotifications);
+    return () => {
+      clearInterval(interval);
+      stopListening();
+    };
   }, []);
 
   const fetchNotifications = async () => {
@@ -53,6 +88,8 @@ export const NotificationBell = () => {
   };
 
   const getNotificationIcon = (type) => {
+    const contract = contractIcon(type);
+    if (contract) return contract;
     switch (type) {
       case 'new_job':
       case 'job_application':
@@ -65,6 +102,10 @@ export const NotificationBell = () => {
         return <MessageCircle className="w-5 h-5 text-purple-600" />;
       case 'job_completed':
         return <Star className="w-5 h-5 text-yellow-600" />;
+      case 'support_ticket':
+        return <MessageCircle className="w-5 h-5 text-orange-600" />;
+      case 'announcement':
+        return <Megaphone className="w-5 h-5 text-orange-600" />;
       default:
         return <AlertCircle className="w-5 h-5 text-gray-600" />;
     }
@@ -137,6 +178,14 @@ export const NotificationBell = () => {
                   onClick={() => {
                     if (!notification.is_read) {
                       markAsRead(notification.id);
+                    }
+                    if (CONTRACT_NOTIFICATION_TYPES.has(notification.type) && notification.data?.job_id) {
+                      setIsOpen(false);
+                      navigate(`/jobs/${notification.data.job_id}`);
+                    }
+                    if (notification.type === 'announcement' && notification.data?.announcement_id) {
+                      setIsOpen(false);
+                      navigate(announcementPath(notification.data.announcement_id));
                     }
                   }}
                 >

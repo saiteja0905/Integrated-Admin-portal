@@ -2,9 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { 
   ShieldCheck, 
   Search, 
-  Filter, 
-  FileText, 
-  Camera, 
+  Filter,
+  Camera,
   CheckCircle, 
   XCircle, 
   AlertTriangle, 
@@ -29,12 +28,22 @@ import {
 import { toast } from 'sonner';
 import axios from 'axios';
 import { API, getErrorMessage } from '../lib/api';
+import { TimePickerField } from './TimePickerField';
+import { formatLocalDateTime, formatTime12h, formatTimeRange, formatTimeRangeText } from '../lib/time';
+
+// History details are shown as recorded, with their times in 12-hour form
+const withTimes12h = (details) => (
+  details && typeof details === 'object'
+    ? Object.fromEntries(Object.entries(details).map(([key, value]) => [key, /_time$/.test(key) ? formatTime12h(value) : value]))
+    : details
+);
 
 export const AdminWorkerVerification = () => {
   const [verifications, setVerifications] = useState([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState('all');
-  const [searchTerm, setSearchTerm] = useState('');
+  // User Management opens this page with ?search=<worker's mobile number or name>
+  const [searchTerm, setSearchTerm] = useState(() => new URLSearchParams(window.location.search).get('search') || '');
 
   // Selected item for modals
   const [selectedVerif, setSelectedVerif] = useState(null);
@@ -56,7 +65,12 @@ export const AdminWorkerVerification = () => {
   const [processingAction, setProcessingAction] = useState(false);
 
   // Scheduling Form State
-  const todayStr = new Date().toISOString().split('T')[0];
+  // Today's date where the admin is (toISOString would give the UTC date, which is
+  // yesterday in India between midnight and 5:30 AM)
+  const todayStr = (() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  })();
   const [scheduleForm, setScheduleForm] = useState({
     location_name: 'Sanyuth Central Verification Hub',
     venue_address: 'Building 5, Innovation Valley, Madhapur, Hyderabad - 500081',
@@ -65,7 +79,7 @@ export const AdminWorkerVerification = () => {
     end_time: '11:00',
     officer_name: 'Ramesh Verma - Senior Verification Officer',
     officer_phone: '+91 98765 43210',
-    instructions: 'Please bring your original physical Aadhaar card, original Labour Certificate, and valid government photo ID.',
+    instructions: 'Please bring your original physical Aadhaar card and a valid government photo ID.',
     admin_notes: '',
     reschedule_reason: ''
   });
@@ -73,14 +87,10 @@ export const AdminWorkerVerification = () => {
   // Manage Modal active tab: 'details', 'edit', 'reschedule', 'outcome', 'history'
   const [manageTab, setManageTab] = useState('details');
 
-  // PDF Viewer Modal
-  const [showPdfViewer, setShowPdfViewer] = useState(false);
-  const [pdfBlobUrl, setPdfBlobUrl] = useState(null);
-  const [loadingPdf, setLoadingPdf] = useState(false);
-
   // Live Photo state for authenticated loading
   const [livePhotoBlobUrl, setLivePhotoBlobUrl] = useState(null);
   const [loadingPhoto, setLoadingPhoto] = useState(false);
+  const [livePhotoError, setLivePhotoError] = useState(false);
 
   useEffect(() => {
     fetchVerifications();
@@ -125,29 +135,38 @@ export const AdminWorkerVerification = () => {
     }
   };
 
+  // The worker's own photo, loaded with the admin's login. Never replaced by another image.
+  const loadLivePhoto = async (verifId) => {
+    setLivePhotoBlobUrl(null);
+    setLivePhotoError(false);
+    setLoadingPhoto(true);
+    try {
+      const token = localStorage.getItem('token');
+      const photoRes = await axios.get(
+        `${API}/admin/worker-verifications/${verifId}/document/live_photo`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          responseType: 'blob'
+        }
+      );
+      setLivePhotoBlobUrl(URL.createObjectURL(photoRes.data));
+    } catch (err) {
+      setLivePhotoError(true);
+    } finally {
+      setLoadingPhoto(false);
+    }
+  };
+
   const openReviewModal = async (verifId) => {
     setLivePhotoBlobUrl(null);
+    setLivePhotoError(false);
     const detail = await fetchVerificationDetail(verifId);
     if (detail) {
       setShowReviewModal(true);
       if (detail.live_photo_url) {
-        try {
-          setLoadingPhoto(true);
-          const token = localStorage.getItem('token');
-          const photoRes = await axios.get(
-            `${API}/admin/worker-verifications/${verifId}/document/live_photo`,
-            {
-              headers: { Authorization: `Bearer ${token}` },
-              responseType: 'blob'
-            }
-          );
-          const blobUrl = URL.createObjectURL(photoRes.data);
-          setLivePhotoBlobUrl(blobUrl);
-        } catch (err) {
-          console.warn('Could not load live photo as blob, falling back to query token URL:', err);
-        } finally {
-          setLoadingPhoto(false);
-        }
+        await loadLivePhoto(verifId);
+      } else {
+        setLivePhotoError(true);
       }
     }
   };
@@ -203,29 +222,6 @@ export const AdminWorkerVerification = () => {
       }
       setManageTab(initialTab);
       setShowManageModal(true);
-    }
-  };
-
-  const handleViewPdf = async () => {
-    if (!selectedVerif?.id) return;
-    try {
-      setLoadingPdf(true);
-      const token = localStorage.getItem('token');
-      const res = await axios.get(
-        `${API}/admin/worker-verifications/${selectedVerif.id}/document/labour_certificate`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-          responseType: 'blob'
-        }
-      );
-      const blob = new Blob([res.data], { type: 'application/pdf' });
-      const blobUrl = URL.createObjectURL(blob);
-      setPdfBlobUrl(blobUrl);
-      setShowPdfViewer(true);
-    } catch (err) {
-      toast.error('Failed to load certificate PDF document');
-    } finally {
-      setLoadingPdf(false);
     }
   };
 
@@ -442,7 +438,7 @@ export const AdminWorkerVerification = () => {
             Worker Identity Verification &amp; Offline Scheduling
           </h1>
           <p className="text-sm text-gray-600">
-            Two-stage verification: Review Aadhaar &amp; Labour certificates, then schedule and conduct in-person identity verification.
+            Two-stage verification: Review Aadhaar details &amp; live photographs, then schedule and conduct in-person identity verification.
           </p>
         </div>
 
@@ -579,7 +575,7 @@ export const AdminWorkerVerification = () => {
                           {v.appointment_date && (
                             <div className="text-[11px] text-gray-500 flex items-center">
                               <Calendar className="w-3 h-3 mr-1 text-gray-400" />
-                              {v.appointment_date} {v.appointment_time ? `(${v.appointment_time})` : ''}
+                              {v.appointment_date} {v.appointment_time ? `(${formatTimeRangeText(v.appointment_time)})` : ''}
                             </div>
                           )}
                         </div>
@@ -690,25 +686,6 @@ export const AdminWorkerVerification = () => {
                 </span>
               </div>
 
-              {/* Labour Certificate */}
-              <div className="p-4 bg-blue-50/50 rounded-xl border border-blue-200 flex justify-between items-center">
-                <div className="flex items-center space-x-3">
-                  <FileText className="w-8 h-8 text-rose-600" />
-                  <div>
-                    <label className="text-xs font-bold text-gray-500 uppercase">Labour Certificate PDF</label>
-                    <p className="text-sm font-bold text-gray-900">{selectedVerif.labour_certificate_name}</p>
-                  </div>
-                </div>
-                <button
-                  onClick={handleViewPdf}
-                  disabled={loadingPdf}
-                  className="px-4 py-2 bg-rose-600 text-white rounded-lg text-xs font-bold hover:bg-rose-700 shadow-sm flex items-center"
-                >
-                  {loadingPdf ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <Eye className="w-3.5 h-3.5 mr-1" />}
-                  View Certificate
-                </button>
-              </div>
-
               {/* Live Photograph */}
               <div className="p-4 bg-purple-50/50 rounded-xl border border-purple-200 space-y-3">
                 <div className="flex justify-between items-center">
@@ -728,16 +705,27 @@ export const AdminWorkerVerification = () => {
                       <Loader2 className="w-8 h-8 text-orange-500 animate-spin mb-2" />
                       <span className="text-xs">Loading live photo securely...</span>
                     </div>
-                  ) : (
+                  ) : livePhotoBlobUrl ? (
                     <img
-                      src={livePhotoBlobUrl || `${API}${selectedVerif.live_photo_url}?token=${localStorage.getItem('token')}`}
-                      alt="Live Photograph preview"
+                      src={livePhotoBlobUrl}
+                      alt={`Live photograph submitted by ${selectedVerif.worker_name}`}
                       className="max-h-72 rounded-xl border border-gray-300 shadow-md object-cover"
-                      onError={(e) => {
-                        e.target.onerror = null;
-                        e.target.src = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80';
-                      }}
+                      data-testid="admin-live-photo"
                     />
+                  ) : livePhotoError && (
+                    <div className="flex flex-col items-center justify-center py-8 text-center" role="alert" data-testid="admin-live-photo-error">
+                      <AlertCircle className="w-8 h-8 text-red-500 mb-2" />
+                      <p className="text-sm font-bold text-gray-900">The worker&apos;s photograph could not be loaded.</p>
+                      <p className="text-xs text-gray-500 mt-1">Do not approve these documents until you can see the photograph.</p>
+                      <button
+                        type="button"
+                        onClick={() => loadLivePhoto(selectedVerif.id)}
+                        className="mt-3 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-xs font-bold hover:bg-gray-50 inline-flex items-center"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                        Try again
+                      </button>
+                    </div>
                   )}
                 </div>
               </div>
@@ -790,11 +778,11 @@ export const AdminWorkerVerification = () => {
           MODAL 2: STAGE 2 IN-PERSON SCHEDULING FORM
          ======================================================================= */}
       {showScheduleModal && selectedVerif && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl p-6 max-w-2xl w-full shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl p-6 max-w-2xl w-full shadow-xl space-y-6 max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-start border-b pb-3">
               <div>
-                <span className="text-xs uppercase font-extrabold text-blue-600">Stage 2 — In-Person Scheduling</span>
+                <span className="text-xs uppercase font-extrabold text-orange-600">Stage 2 — In-Person Scheduling</span>
                 <h2 className="text-xl font-bold text-gray-900">Schedule In-Person Verification</h2>
                 <p className="text-xs text-gray-500">Worker: <span className="font-bold text-gray-800">{selectedVerif.worker_name}</span> ({selectedVerif.worker_phone})</p>
               </div>
@@ -806,61 +794,63 @@ export const AdminWorkerVerification = () => {
             <form onSubmit={handleScheduleSubmit} className="space-y-4">
               {/* Location Name */}
               <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1">Verification Center / Location Name *</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Verification Center / Location Name *</label>
                 <input
                   type="text"
                   required
                   value={scheduleForm.location_name}
                   onChange={(e) => setScheduleForm({ ...scheduleForm, location_name: e.target.value })}
                   placeholder="e.g. Sanyuth Central Verification Hub"
-                  className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent"
                 />
               </div>
 
               {/* Venue Address */}
               <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1">Complete Venue Address *</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Complete Venue Address *</label>
                 <textarea
                   required
                   rows={2}
                   value={scheduleForm.venue_address}
                   onChange={(e) => setScheduleForm({ ...scheduleForm, venue_address: e.target.value })}
                   placeholder="Street, Landmark, City, State, PIN"
-                  className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent"
                 />
               </div>
 
               {/* Date & Time Slot */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">Appointment Date *</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Appointment Date *</label>
                   <input
                     type="date"
                     required
                     min={todayStr}
                     value={scheduleForm.appointment_date}
                     onChange={(e) => setScheduleForm({ ...scheduleForm, appointment_date: e.target.value })}
-                    className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">Start Time (24h) *</label>
-                  <input
-                    type="time"
-                    required
+                  <label htmlFor="schedule-start-time" className="block text-sm font-medium text-gray-700 mb-1">Start Time *</label>
+                  <TimePickerField
+                    id="schedule-start-time"
+                    label="Start Time"
                     value={scheduleForm.start_time}
-                    onChange={(e) => setScheduleForm({ ...scheduleForm, start_time: e.target.value })}
-                    className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    onChange={(value) => setScheduleForm({ ...scheduleForm, start_time: value })}
+                    className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent min-h-[43px]"
+                    iconClassName="w-4 h-4"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">End Time (24h) *</label>
-                  <input
-                    type="time"
-                    required
+                  <label htmlFor="schedule-end-time" className="block text-sm font-medium text-gray-700 mb-1">End Time *</label>
+                  <TimePickerField
+                    id="schedule-end-time"
+                    label="End Time"
                     value={scheduleForm.end_time}
-                    onChange={(e) => setScheduleForm({ ...scheduleForm, end_time: e.target.value })}
-                    className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    onChange={(value) => setScheduleForm({ ...scheduleForm, end_time: value })}
+                    className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent min-h-[43px]"
+                    iconClassName="w-4 h-4"
                   />
                 </div>
               </div>
@@ -868,51 +858,51 @@ export const AdminWorkerVerification = () => {
               {/* Verification Officer Details */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">Assigned Verification Officer Name *</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Assigned Verification Officer Name *</label>
                   <input
                     type="text"
                     required
                     value={scheduleForm.officer_name}
                     onChange={(e) => setScheduleForm({ ...scheduleForm, officer_name: e.target.value })}
                     placeholder="e.g. Ramesh Verma"
-                    className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">Officer Contact Phone *</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Officer Contact Phone *</label>
                   <input
                     type="text"
                     required
                     value={scheduleForm.officer_phone}
                     onChange={(e) => setScheduleForm({ ...scheduleForm, officer_phone: e.target.value })}
                     placeholder="e.g. +91 98765 43210"
-                    className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent"
                   />
                 </div>
               </div>
 
               {/* Instructions for Worker */}
               <div>
-                <label className="block text-xs font-bold text-gray-700 mb-1">Instructions &amp; Required Documents for Worker *</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Instructions &amp; Required Documents for Worker *</label>
                 <textarea
                   required
                   rows={2}
                   value={scheduleForm.instructions}
                   onChange={(e) => setScheduleForm({ ...scheduleForm, instructions: e.target.value })}
                   placeholder="List original documents and arrival instructions"
-                  className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  className="w-full px-3 py-2.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent"
                 />
               </div>
 
               {/* Optional Internal Admin Notes */}
-              <div className="p-3 bg-amber-50 rounded-xl border border-amber-200">
-                <label className="block text-xs font-bold text-amber-900 mb-1">Internal Admin Notes (Private — Not shown to Worker)</label>
+              <div className="p-3 bg-amber-50 rounded-lg border border-amber-200">
+                <label className="block text-sm font-medium text-amber-900 mb-1">Internal Admin Notes (Private — Not shown to Worker)</label>
                 <textarea
                   rows={2}
                   value={scheduleForm.admin_notes}
                   onChange={(e) => setScheduleForm({ ...scheduleForm, admin_notes: e.target.value })}
                   placeholder="Notes for the assigned officer, specific checks needed, etc."
-                  className="w-full p-2 border border-amber-300 rounded-lg text-sm bg-white focus:outline-none"
+                  className="w-full px-3 py-2 border border-amber-300 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-transparent"
                 />
               </div>
 
@@ -920,14 +910,14 @@ export const AdminWorkerVerification = () => {
                 <button
                   type="button"
                   onClick={() => setShowScheduleModal(false)}
-                  className="px-4 py-2.5 border border-gray-300 text-gray-700 rounded-xl font-bold hover:bg-gray-50 text-sm"
+                  className="px-4 py-2.5 border border-gray-300 text-gray-700 rounded-lg font-medium hover:bg-gray-50 text-sm"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={processingAction}
-                  className="px-6 py-2.5 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 shadow-md transition flex items-center text-sm disabled:opacity-50"
+                  className="px-6 py-2.5 bg-orange-600 text-white rounded-lg font-medium hover:bg-orange-700 shadow-sm transition flex items-center text-sm disabled:opacity-50"
                 >
                   {processingAction ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Calendar className="w-4 h-4 mr-2" />}
                   {selectedVerif.appointment ? 'Save Appointment Details' : 'Confirm & Schedule Appointment'}
@@ -1023,7 +1013,7 @@ export const AdminWorkerVerification = () => {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
                     <div>
                       <span className="text-xs text-gray-500 font-semibold">Date &amp; Time:</span>
-                      <p className="font-bold text-gray-900">{selectedVerif.appointment.appointment_date} ({selectedVerif.appointment.start_time} - {selectedVerif.appointment.end_time})</p>
+                      <p className="font-bold text-gray-900">{selectedVerif.appointment.appointment_date} ({formatTimeRange(selectedVerif.appointment.start_time, selectedVerif.appointment.end_time)})</p>
                     </div>
                     <div>
                       <span className="text-xs text-gray-500 font-semibold">Location / Center:</span>
@@ -1118,23 +1108,25 @@ export const AdminWorkerVerification = () => {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-gray-700 mb-1">Start Time (24h) *</label>
-                    <input
-                      type="time"
-                      required
+                    <label htmlFor="edit-start-time" className="block text-xs font-bold text-gray-700 mb-1">Start Time *</label>
+                    <TimePickerField
+                      id="edit-start-time"
+                      label="Start Time"
                       value={scheduleForm.start_time}
-                      onChange={(e) => setScheduleForm({ ...scheduleForm, start_time: e.target.value })}
-                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                      onChange={(value) => setScheduleForm({ ...scheduleForm, start_time: value })}
+                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none min-h-[43px]"
+                      iconClassName="w-4 h-4"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-gray-700 mb-1">End Time (24h) *</label>
-                    <input
-                      type="time"
-                      required
+                    <label htmlFor="edit-end-time" className="block text-xs font-bold text-gray-700 mb-1">End Time *</label>
+                    <TimePickerField
+                      id="edit-end-time"
+                      label="End Time"
                       value={scheduleForm.end_time}
-                      onChange={(e) => setScheduleForm({ ...scheduleForm, end_time: e.target.value })}
-                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                      onChange={(value) => setScheduleForm({ ...scheduleForm, end_time: value })}
+                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none min-h-[43px]"
+                      iconClassName="w-4 h-4"
                     />
                   </div>
                 </div>
@@ -1313,23 +1305,25 @@ export const AdminWorkerVerification = () => {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-gray-700 mb-1">New Start Time *</label>
-                    <input
-                      type="time"
-                      required
+                    <label htmlFor="reschedule-start-time" className="block text-xs font-bold text-gray-700 mb-1">New Start Time *</label>
+                    <TimePickerField
+                      id="reschedule-start-time"
+                      label="New Start Time"
                       value={scheduleForm.start_time}
-                      onChange={(e) => setScheduleForm({ ...scheduleForm, start_time: e.target.value })}
-                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                      onChange={(value) => setScheduleForm({ ...scheduleForm, start_time: value })}
+                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none min-h-[43px]"
+                      iconClassName="w-4 h-4"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-gray-700 mb-1">New End Time *</label>
-                    <input
-                      type="time"
-                      required
+                    <label htmlFor="reschedule-end-time" className="block text-xs font-bold text-gray-700 mb-1">New End Time *</label>
+                    <TimePickerField
+                      id="reschedule-end-time"
+                      label="New End Time"
                       value={scheduleForm.end_time}
-                      onChange={(e) => setScheduleForm({ ...scheduleForm, end_time: e.target.value })}
-                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                      onChange={(value) => setScheduleForm({ ...scheduleForm, end_time: value })}
+                      className="w-full p-2.5 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-purple-500 focus:outline-none min-h-[43px]"
+                      iconClassName="w-4 h-4"
                     />
                   </div>
                 </div>
@@ -1380,7 +1374,7 @@ export const AdminWorkerVerification = () => {
                       <div key={i} className="p-3 bg-gray-50 border rounded-xl text-xs space-y-1">
                         <div className="flex justify-between items-center">
                           <span className="font-bold uppercase text-purple-700">{h.action}</span>
-                          <span className="text-gray-400">{new Date(h.timestamp).toLocaleString()}</span>
+                          <span className="text-gray-400">{formatLocalDateTime(h.timestamp)}</span>
                         </div>
                         {h.reason && (
                           <p className="text-gray-700"><span className="font-semibold">Reason:</span> {h.reason}</p>
@@ -1392,7 +1386,7 @@ export const AdminWorkerVerification = () => {
                           <p className="text-amber-700"><span className="font-semibold">Admin Notes:</span> {h.notes}</p>
                         )}
                         {h.details && (
-                          <p className="text-gray-500 font-mono text-[11px]">{JSON.stringify(h.details)}</p>
+                          <p className="text-gray-500 font-mono text-[11px]">{JSON.stringify(withTimes12h(h.details))}</p>
                         )}
                       </div>
                     ))}
@@ -1417,7 +1411,7 @@ export const AdminWorkerVerification = () => {
             </div>
             <h3 className="text-lg font-bold text-gray-900">Approve Stage 1 Documents?</h3>
             <p className="text-sm text-gray-600">
-              This will approve the worker&apos;s submitted Aadhaar details and Labour Certificate PDF. Stage 2 (In-Person Verification) scheduling will become available.
+              This will approve the worker&apos;s submitted Aadhaar details and Live Photograph. Stage 2 (In-Person Verification) scheduling will become available.
             </p>
             <div className="flex gap-3 pt-2">
               <button
@@ -1459,7 +1453,7 @@ export const AdminWorkerVerification = () => {
               <textarea
                 value={rejectionReason}
                 onChange={(e) => setRejectionReason(e.target.value)}
-                placeholder="e.g. Labour certificate signature is unclear. Please re-upload a clear PDF document."
+                placeholder="e.g. The live photograph is blurred. Please submit a clear photo of your face."
                 rows={4}
                 className="w-full p-3 border border-gray-300 rounded-xl text-sm focus:ring-2 focus:ring-red-500 focus:outline-none"
               />
@@ -1529,31 +1523,6 @@ export const AdminWorkerVerification = () => {
         </div>
       )}
 
-      {/* =======================================================================
-          PDF VIEWER MODAL
-         ======================================================================= */}
-      {showPdfViewer && (
-        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl p-4 max-w-4xl w-full h-[85vh] shadow-2xl flex flex-col">
-            <div className="flex justify-between items-center border-b pb-3 mb-3">
-              <h3 className="font-bold text-gray-900 flex items-center">
-                <FileText className="w-5 h-5 text-rose-600 mr-2" />
-                Labour Certificate PDF Viewer
-              </h3>
-              <button onClick={() => setShowPdfViewer(false)} className="text-gray-500 hover:text-gray-700">
-                <XCircle className="w-6 h-6" />
-              </button>
-            </div>
-            <div className="flex-1 bg-gray-100 rounded-xl overflow-hidden">
-              {pdfBlobUrl ? (
-                <iframe src={pdfBlobUrl} title="Labour Certificate PDF" className="w-full h-full border-0" />
-              ) : (
-                <div className="p-8 text-center">Loading PDF...</div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

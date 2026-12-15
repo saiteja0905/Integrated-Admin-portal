@@ -4,6 +4,7 @@ import { X, CreditCard, Smartphone, Banknote, CheckCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import axios from 'axios';
 import { API, getErrorMessage } from '../lib/api';
+import { SANYUTH_LOGO_ICON_SRC } from './SanyuthLogo';
 
 export const PaymentModal = ({ isOpen, onClose, job, amount, onSuccess }) => {
   // react-razorpay v3 returns an object (v2 returned an array)
@@ -74,6 +75,7 @@ export const PaymentModal = ({ isOpen, onClose, job, amount, onSuccess }) => {
         currency: 'INR',
         order_id: razorpay_order_id,
         name: 'Sanyuth',
+        image: `${window.location.origin}${SANYUTH_LOGO_ICON_SRC}`,
         description: `Payment for ${job.title}`,
         handler: async (razorpayResponse) => {
           try {
